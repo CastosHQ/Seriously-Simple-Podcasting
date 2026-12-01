@@ -88,7 +88,8 @@ if ( $episode_image ) : ?>
 	<googleplay:block><?php echo esc_xml( $block_flag ); ?></googleplay:block>
 <?php
 
-if ( $transcript_url && $transcript_mime ) : ?>
+if ( ! empty( $transcript_url ) && ! empty( $transcript_mime ) ) :
+	?>
 	<podcast:transcript url="<?php echo esc_url( $transcript_url ) ?>" type="<?php echo esc_attr( $transcript_mime ) ?>"/>
 <?php endif;
 

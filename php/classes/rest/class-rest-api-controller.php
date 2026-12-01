@@ -108,6 +108,10 @@ class Rest_Api_Controller {
 
 		add_filter( 'rest_post_dispatch', array( $this, 'maybe_add_ssp_version' ), 10, 3 );
 
+		// Castos serves its own private feeds, so its requests get the real content and excerpt.
+		add_filter( 'rest_request_before_callbacks', array( $this, 'maybe_suspend_private_content_for_castos' ), 10, 3 );
+		add_filter( 'rest_request_after_callbacks', array( $this, 'restore_private_content_after_castos' ), 10, 3 );
+
 		add_action( 'rest_prepare_' . SSP_CPT_PODCAST, array( $this, 'default_series_response' ) );
 
 		$post_types = ssp_post_types( true, false );
@@ -119,6 +123,54 @@ class Rest_Api_Controller {
 		$series_taxonomy = ssp_series_taxonomy();
 
 		add_filter( "rest_prepare_{$series_taxonomy}", array( $this, 'change_default_series_title' ), 10, 2 );
+	}
+
+	/**
+	 * Private message filters suspended for Castos-authenticated requests, keyed by request.
+	 *
+	 * @var array
+	 */
+	protected $suspended_private_filters = array();
+
+	/**
+	 * Suspends the private message filters for a Castos-authenticated request.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @param mixed            $response Response to replace the requested version with.
+	 * @param array            $handler  Route handler.
+	 * @param \WP_REST_Request $request  Request.
+	 *
+	 * @return mixed
+	 */
+	public function maybe_suspend_private_content_for_castos( $response, $handler, $request ) {
+		if ( $request instanceof \WP_REST_Request && Episodes_Rest_Controller::is_castos_authenticated( $request ) ) {
+			$this->suspended_private_filters[ spl_object_hash( $request ) ] = ssp_frontend_controller()->suspend_private_content_filters();
+		}
+
+		return $response;
+	}
+
+	/**
+	 * Restores the private message filters after a Castos-authenticated request.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @param mixed            $response Response.
+	 * @param array            $handler  Route handler.
+	 * @param \WP_REST_Request $request  Request.
+	 *
+	 * @return mixed
+	 */
+	public function restore_private_content_after_castos( $response, $handler, $request ) {
+		$key = $request instanceof \WP_REST_Request ? spl_object_hash( $request ) : '';
+
+		if ( $key && isset( $this->suspended_private_filters[ $key ] ) ) {
+			ssp_frontend_controller()->restore_private_content_filters( $this->suspended_private_filters[ $key ] );
+			unset( $this->suspended_private_filters[ $key ] );
+		}
+
+		return $response;
 	}
 
 	/**
@@ -202,31 +254,9 @@ class Rest_Api_Controller {
 			$this->cookie_authenticated = true;
 		}
 
-		// If Castos-authenticated or user has edit permission, show meta.
-		if ( Episodes_Rest_Controller::is_castos_authenticated( $request ) || current_user_can( 'edit_post', $post->ID ) ) {
-			return $response;
-		}
-
 		// Meta holds the media URLs, so it is hidden whenever the episode is inaccessible.
 		if ( ! ssp_can_access_episode( $post, $request ) ) {
 			unset( $response->data['meta'], $response->data['ssp_episode_guid'] );
-			return $response;
-		}
-
-		$terms = wp_get_post_terms( $post->ID, ssp_series_taxonomy() );
-
-		// Check default podcast privacy if no series
-		if ( empty( $terms ) && 'yes' === ssp_get_option( 'is_podcast_private' ) ) {
-			unset( $response->data['meta'], $response->data['ssp_episode_guid'] );
-			return $response;
-		}
-
-		// Check if any series is private
-		foreach ( $terms as $term ) {
-			if ( 'yes' === ssp_get_option( 'is_podcast_private', '', $term->term_id ) ) {
-				unset( $response->data['meta'], $response->data['ssp_episode_guid'] );
-				break;
-			}
 		}
 
 		return $response;

@@ -92,6 +92,29 @@ class Feed_Controller {
 
 		// Keep password-protected episodes out of core's series feed. Core already omits their enclosures.
 		add_action( 'pre_get_posts', array( $this, 'exclude_password_protected_from_series_feed' ) );
+
+		// Keep the media of inaccessible episodes out of core's feeds.
+		add_filter( 'rss_enclosure', array( $this, 'remove_inaccessible_episode_enclosure' ) );
+		add_filter( 'atom_enclosure', array( $this, 'remove_inaccessible_episode_enclosure' ) );
+	}
+
+	/**
+	 * Removes the enclosure from core feed items of episodes the visitor cannot access.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @param string $enclosure Enclosure tag.
+	 *
+	 * @return string
+	 */
+	public function remove_inaccessible_episode_enclosure( $enclosure ) {
+		$post = get_post();
+
+		if ( ! $post instanceof \WP_Post || ! in_array( $post->post_type, ssp_post_types(), true ) ) {
+			return $enclosure;
+		}
+
+		return ssp_can_access_episode( $post ) ? $enclosure : '';
 	}
 
 	/**
@@ -350,6 +373,11 @@ class Feed_Controller {
 		$ss_podcasting = ssp_frontend_controller();
 
 		$post_id = get_the_ID();
+
+		// Episodes of a private series stay out of every feed.
+		if ( ssp_is_private_series_episode( $post_id ) ) {
+			return '';
+		}
 
 		// Audio file
 		$audio_file = $ss_podcasting->get_enclosure( $post_id );

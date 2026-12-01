@@ -205,7 +205,7 @@ class Feed_Handler implements Service {
 	 * @param int $series_id Series term ID.
 	 */
 	public function maybe_protect_private_feed( $series_id ) {
-		if ( 'yes' !== ssp_get_option( 'is_podcast_private', '', $series_id ) ) {
+		if ( ! ssp_is_series_private( $series_id ) ) {
 			return;
 		}
 
@@ -288,18 +288,18 @@ class Feed_Handler implements Service {
 	}
 
 	/**
-	 * Get excluded series.
+	 * Gets the series whose episodes a feed leaves out: private series in every feed, plus
+	 * the series excluded from the default feed.
 	 *
 	 * @param int $series_id Series term ID.
 	 *
 	 * @return array Array of excluded series slugs.
 	 */
 	public function get_excluded_series( $series_id ) {
-		$exclude_series = array();
-
-		if ( $series_id && ssp_get_default_series_id() != $series_id ) {
-			return $exclude_series;
-		}
+		$exclude_series    = array();
+		$default_series_id = ssp_get_default_series_id();
+		$is_default_feed   = ! $series_id || intval( $series_id ) === $default_series_id;
+		$feed_series_id    = $series_id ? intval( $series_id ) : $default_series_id;
 
 		$series = get_terms(
 			array(
@@ -308,14 +308,15 @@ class Feed_Handler implements Service {
 			)
 		);
 
-		$default_series_id = ssp_get_default_series_id();
-
 		foreach ( $series as $feed ) {
-			if ( $feed->term_id == $default_series_id ) {
+			if ( (int) $feed->term_id === $feed_series_id ) {
 				continue;
 			}
-			$exclude_feed_option = get_option( 'ss_podcasting_exclude_feed_' . $feed->term_id, 'off' );
-			if ( 'on' === $exclude_feed_option ) {
+
+			$is_private  = ssp_is_series_private( $feed->term_id );
+			$is_excluded = $is_default_feed && 'on' === get_option( 'ss_podcasting_exclude_feed_' . $feed->term_id, 'off' );
+
+			if ( $is_private || $is_excluded ) {
 				$exclude_series[] = $feed->slug;
 			}
 		}

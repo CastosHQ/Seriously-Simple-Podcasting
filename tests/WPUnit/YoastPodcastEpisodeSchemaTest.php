@@ -2,6 +2,7 @@
 
 namespace Tests\WPUnit;
 
+use SeriouslySimplePodcasting\Controllers\Settings_Controller;
 use SeriouslySimplePodcasting\Integrations\Yoast\Schema\PodcastEpisode;
 
 // Yoast SEO is not activated in the WPUnit suite, so the schema base class this
@@ -17,8 +18,24 @@ class YoastPodcastEpisodeSchemaTest extends \Codeception\TestCase\WPTestCase {
 
 	const ENCLOSURE = 'https://episodes.castos.com/example-episode.mp3';
 
+	/** @var int[] */
+	private $private_series_ids = array();
+
+	/** @var mixed */
+	private $plain_private_backup;
+
 	protected function setUp(): void {
 		parent::setUp();
+
+		$this->private_series_ids = array();
+		$this->plain_private_backup = get_option( Settings_Controller::SETTINGS_BASE . 'is_podcast_private', false );
+		wp_set_current_user( 0 );
+
+		// WordPress unregisters custom post types and taxonomies between tests.
+		ssp_app()->get_service( 'cpt_podcast_handler' )->register_post_type();
+		$property = new \ReflectionProperty( 'SeriouslySimplePodcasting\\Controllers\\App_Controller', 'series_controller' );
+		$property->setAccessible( true );
+		$property->getValue( ssp_app() )->register_taxonomy();
 
 		// An empty duration meta makes get_duration() read the media file and write
 		// the result back; disabling that keeps the absent-duration cases read-only.
@@ -26,6 +43,15 @@ class YoastPodcastEpisodeSchemaTest extends \Codeception\TestCase\WPTestCase {
 	}
 
 	protected function tearDown(): void {
+		foreach ( $this->private_series_ids as $series_id ) {
+			delete_option( Settings_Controller::SETTINGS_BASE . 'is_podcast_private_' . $series_id );
+		}
+		if ( false === $this->plain_private_backup ) {
+			delete_option( Settings_Controller::SETTINGS_BASE . 'is_podcast_private' );
+		} else {
+			update_option( Settings_Controller::SETTINGS_BASE . 'is_podcast_private', $this->plain_private_backup );
+		}
+		wp_set_current_user( 0 );
 		remove_filter( 'ssp_enable_get_file_duration', '__return_false' );
 		parent::tearDown();
 	}
@@ -211,6 +237,61 @@ class YoastPodcastEpisodeSchemaTest extends \Codeception\TestCase\WPTestCase {
 	}
 
 	/**
+	 * An inaccessible private-series episode exposes neither its media URL nor excerpt.
+	 */
+	public function testInaccessiblePrivateSeriesEpisodeOmitsMediaUrlAndExcerpt() {
+		$excerpt    = 'Private series excerpt that must stay hidden.';
+		$episode_id = $this->createPrivateSeriesEpisode( $excerpt );
+		wp_set_current_user( 0 );
+
+		$schema = $this->generateSchema( $episode_id );
+
+		$this->assertSchemaOmitsEpisodeDetails( $schema, $excerpt );
+	}
+
+	/**
+	 * A password-protected episode exposes neither its media URL nor excerpt to visitors.
+	 */
+	public function testInaccessiblePasswordProtectedEpisodeOmitsMediaUrlAndExcerpt() {
+		$excerpt = 'Password-protected excerpt that must stay hidden.';
+		update_option( Settings_Controller::SETTINGS_BASE . 'is_podcast_private', 'no' );
+		$episode_id = $this->createEpisodeWithExcerpt( $excerpt, 'schema-password' );
+		wp_set_current_user( 0 );
+
+		$schema = $this->generateSchema( $episode_id );
+
+		$this->assertSchemaOmitsEpisodeDetails( $schema, $excerpt );
+	}
+
+	/**
+	 * Editors retain the media URL and excerpt for a private-series episode.
+	 */
+	public function testEditorKeepsFullSchemaForPrivateSeriesEpisode() {
+		$excerpt    = 'Private series excerpt visible to editors.';
+		$episode_id = $this->createPrivateSeriesEpisode( $excerpt );
+		wp_set_current_user( self::factory()->user->create( array( 'role' => 'editor' ) ) );
+
+		$schema = $this->generateSchema( $episode_id );
+
+		$this->assertSame( self::ENCLOSURE, $schema['audio']['contentUrl'] );
+		$this->assertSame( $excerpt, $schema['description'] );
+	}
+
+	/**
+	 * A public episode keeps exposing its media URL and excerpt.
+	 */
+	public function testPublicEpisodeKeepsMediaUrlAndExcerptInSchema() {
+		$excerpt = 'Public episode excerpt.';
+		update_option( Settings_Controller::SETTINGS_BASE . 'is_podcast_private', 'no' );
+		$episode_id = $this->createEpisodeWithExcerpt( $excerpt );
+
+		$schema = $this->generateSchema( $episode_id );
+
+		$this->assertSame( self::ENCLOSURE, $schema['audio']['contentUrl'] );
+		$this->assertSame( $excerpt, $schema['description'] );
+	}
+
+	/**
 	 * The enclosure is exposed under the graph key matching the episode's media type.
 	 *
 	 * @dataProvider episodeTypeProvider
@@ -235,6 +316,53 @@ class YoastPodcastEpisodeSchemaTest extends \Codeception\TestCase\WPTestCase {
 			'unrecognised type' => array( 'something-else', 'associatedMedia', 'MediaObject' ),
 			'no type recorded'  => array( '', 'audio', 'AudioObject' ),
 		);
+	}
+
+	/**
+	 * Creates an episode with a specific excerpt and optional password.
+	 */
+	protected function createEpisodeWithExcerpt( $excerpt, $password = '' ) {
+		$episode_id = $this->createEpisode( '13:38' );
+		wp_update_post(
+			array(
+				'ID'            => $episode_id,
+				'post_excerpt'  => $excerpt,
+				'post_password' => $password,
+			)
+		);
+
+		return $episode_id;
+	}
+
+	/**
+	 * Creates an episode in a private series.
+	 */
+	protected function createPrivateSeriesEpisode( $excerpt ) {
+		$series_id = $this->factory()->term->create(
+			array(
+				'taxonomy' => ssp_series_taxonomy(),
+				'name'     => 'Private schema series',
+			)
+		);
+		$episode_id = $this->createEpisodeWithExcerpt( $excerpt );
+		wp_set_object_terms( $episode_id, array( $series_id ), ssp_series_taxonomy() );
+		update_option( Settings_Controller::SETTINGS_BASE . 'is_podcast_private_' . $series_id, 'yes' );
+		$this->private_series_ids[] = $series_id;
+
+		return $episode_id;
+	}
+
+	/**
+	 * Asserts that inaccessible episode details do not appear anywhere in the schema.
+	 */
+	protected function assertSchemaOmitsEpisodeDetails( $schema, $excerpt ) {
+		// Unescaped slashes so the raw ENCLOSURE URL is searched in the same form it is encoded.
+		$output = wp_json_encode( $schema, JSON_UNESCAPED_SLASHES );
+
+		$this->assertIsString( $output );
+		$this->assertArrayNotHasKey( 'description', $schema );
+		$this->assertStringNotContainsString( self::ENCLOSURE, $output );
+		$this->assertStringNotContainsString( $excerpt, $output );
 	}
 
 	/**

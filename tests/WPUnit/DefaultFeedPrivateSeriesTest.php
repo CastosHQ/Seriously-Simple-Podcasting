@@ -265,6 +265,55 @@ class DefaultFeedPrivateSeriesTest extends \Codeception\TestCase\WPTestCase {
 		$this->assertContains( $default_ep, $ids );
 	}
 
+	public function test_default_feed_keeps_private_rule_when_filter_supplies_or_tax_query() {
+		$taxonomy = ssp_series_taxonomy();
+		$series_a = self::factory()->term->create( array( 'taxonomy' => $taxonomy, 'name' => 'Show A' ) );
+		$series_b = self::factory()->term->create( array( 'taxonomy' => $taxonomy, 'name' => 'Show B' ) );
+		$series_c = self::factory()->term->create( array( 'taxonomy' => $taxonomy, 'name' => 'Show C' ) );
+		foreach ( array( $series_a, $series_b, $series_c ) as $id ) {
+			update_option( 'ss_podcasting_exclude_feed_' . $id, 'off' );
+		}
+
+		$a_only    = $this->create_episode( array( $series_a ) );
+		$b_only    = $this->create_episode( array( $series_b ) );
+		$c_only    = $this->create_episode( array( $series_c ) );
+		$a_private = $this->create_episode( array( $series_a, $this->private_series_id ) );
+
+		$callback = function ( $args, $context ) use ( $taxonomy, $series_a, $series_b ) {
+			if ( 'feed' !== $context ) {
+				return $args;
+			}
+			$args['tax_query'] = array(
+				'relation' => 'OR',
+				array(
+					'taxonomy' => $taxonomy,
+					'field'    => 'term_id',
+					'terms'    => array( $series_a ),
+				),
+				array(
+					'taxonomy' => $taxonomy,
+					'field'    => 'term_id',
+					'terms'    => array( $series_b ),
+				),
+			);
+
+			return $args;
+		};
+		add_filter( 'ssp_episode_query_args', $callback, 10, 2 );
+
+		$ids = $this->default_feed_ids();
+
+		remove_filter( 'ssp_episode_query_args', $callback, 10 );
+		foreach ( array( $series_a, $series_b, $series_c ) as $id ) {
+			delete_option( 'ss_podcasting_exclude_feed_' . $id );
+		}
+
+		$this->assertContains( $a_only, $ids );
+		$this->assertContains( $b_only, $ids );
+		$this->assertNotContains( $c_only, $ids );
+		$this->assertNotContains( $a_private, $ids );
+	}
+
 	/**
 	 * @return int[] Parent (Private) and child (public) series term IDs.
 	 */

@@ -375,8 +375,11 @@ class Feed_Handler implements Service {
 		}
 
 		if ( $clauses ) {
-			$tax_query         = isset( $args['tax_query'] ) ? $args['tax_query'] : array();
-			$args['tax_query'] = array_merge( $tax_query, $clauses ); // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_tax_query
+			// Keep the existing query as one group, so its own relation can't loosen these clauses.
+			if ( ! empty( $args['tax_query'] ) ) {
+				array_unshift( $clauses, $args['tax_query'] );
+			}
+			$args['tax_query'] = array_merge( array( 'relation' => 'AND' ), $clauses ); // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_tax_query
 		}
 
 		return $args;

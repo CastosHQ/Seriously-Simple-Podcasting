@@ -80,14 +80,14 @@ class PrivateSeriesFeedAndExcerptTest extends \Codeception\TestCase\WPTestCase {
 		$this->assertSame( '', $this->feed_item( $episode_id, 0 ) );
 	}
 
-	public function test_legacy_private_episode_is_not_excluded_by_feed_query_but_dropped_per_item() {
+	public function test_series_less_episode_is_left_out_of_feed_query_and_dropped_per_item_when_plain_option_is_private() {
 		update_option( Settings_Controller::SETTINGS_BASE . 'is_podcast_private', 'yes' );
 		$episode_id = $this->create_episode( array() );
 
 		$feed_handler = $this->app_property( 'feed_handler' );
 		$query        = $feed_handler->get_feed_query( '', $feed_handler->get_excluded_series( 0 ), 'published' );
 
-		$this->assertContains( $episode_id, wp_list_pluck( $query->posts, 'ID' ) );
+		$this->assertNotContains( $episode_id, wp_list_pluck( $query->posts, 'ID' ) );
 		$this->assertSame( '', $this->feed_item( $episode_id, 0 ) );
 	}
 

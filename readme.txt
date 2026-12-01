@@ -4,7 +4,7 @@ Tags: podcast, audio, itunes, podcasting, playlist
 Requires at least: 5.3
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 3.18.0-alpha.9
+Stable tag: 3.18.0-alpha.10
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
 
@@ -164,6 +164,13 @@ You can find complete user and developer documentation (along with the FAQs) on 
 15. View podcast episodes in the At A Glance widget on the main WordPress dashboard.
 
 == Changelog ==
+
+= 3.18.0-alpha.10 =
+2026-12-01
+[UPDATE] Episodes of a private podcast no longer appear in other podcast feeds, and their excerpts are hidden from visitors
+[FIX] Sharing an episode to X (Twitter) or Facebook from the player now shows the episode title correctly, with a link to the episode
+[FIX] Castos now receives the real show notes for episodes of private podcasts
+[FIX] Security improvements
 
 = 3.18.0-alpha.9 =
 2026-11-23

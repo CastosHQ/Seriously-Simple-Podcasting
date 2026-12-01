@@ -641,7 +641,17 @@ class Castos_Handler implements Service {
 	public function get_episode_content( $episode_id, $series_id ) {
 		$is_excerpt_mode = $this->feed_handler->is_excerpt_mode( $series_id );
 
-		return $this->feed_handler->get_feed_item_description( $episode_id, $is_excerpt_mode );
+		// Castos serves its own private feeds, so it receives the real show notes.
+		$frontend = ssp_frontend_controller();
+		$removed  = $frontend->suspend_private_content_filters();
+
+		try {
+			$content = $this->feed_handler->get_feed_item_description( $episode_id, $is_excerpt_mode );
+		} finally {
+			$frontend->restore_private_content_filters( $removed );
+		}
+
+		return $content;
 	}
 
 	/**

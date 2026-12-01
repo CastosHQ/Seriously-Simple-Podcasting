@@ -506,23 +506,27 @@ if ( ! function_exists( 'ssp_episodes' ) ) {
 			);
 		}
 
+		$tax_query = array();
+
+		if ( $series && ssp_get_default_series_slug() !== $series ) {
+			$tax_query[] = array(
+				'taxonomy' => ssp_series_taxonomy(),
+				'field'    => 'slug',
+				'terms'    => esc_attr( $series ),
+			);
+		}
+
 		if ( $exclude_series ) {
-			$args['tax_query'] = array(
-				array(
-					'taxonomy' => ssp_series_taxonomy(),
-					'field'    => 'slug',
-					'terms'    => $exclude_series,
-					'operator' => 'NOT IN',
-				),
+			$tax_query[] = array(
+				'taxonomy' => ssp_series_taxonomy(),
+				'field'    => 'slug',
+				'terms'    => $exclude_series,
+				'operator' => 'NOT IN',
 			);
-		} elseif ( $series && $series != ssp_get_default_series_slug() ) {
-			$args['tax_query'] = array(
-				array(
-					'taxonomy' => ssp_series_taxonomy(),
-					'field'    => 'slug',
-					'terms'    => esc_attr( $series ),
-				),
-			);
+		}
+
+		if ( $tax_query ) {
+			$args['tax_query'] = $tax_query;
 		}
 
 		$args = apply_filters( 'ssp_episode_query_args', $args, $context );
@@ -2014,6 +2018,60 @@ if ( ! function_exists( 'ssp_series_passthrough_required' ) ) {
 	}
 }
 
+if ( ! function_exists( 'ssp_is_series_private' ) ) {
+	/**
+	 * Checks whether a series is set to private. Series ID 0 reads the plain private option,
+	 * which applies to legacy episodes with no series term.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @param int $series_id Series term ID.
+	 *
+	 * @return bool
+	 */
+	function ssp_is_series_private( $series_id ) {
+		return 'yes' === ssp_get_option( 'is_podcast_private', '', $series_id );
+	}
+}
+
+if ( ! function_exists( 'ssp_is_private_series_episode' ) ) {
+	/**
+	 * Checks whether any assigned series has its suffixed private option enabled, or whether a legacy episode with no series term has the plain private option enabled.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @param int $episode_id Episode ID.
+	 *
+	 * @return bool
+	 */
+	function ssp_is_private_series_episode( $episode_id ) {
+		$terms = wp_get_post_terms( $episode_id, ssp_series_taxonomy() );
+
+		if ( ! is_array( $terms ) ) {
+			return false;
+		}
+
+		if ( empty( $terms ) ) {
+			return ssp_is_series_private( 0 );
+		}
+
+		foreach ( $terms as $term ) {
+			$term_id = 0;
+			if ( is_object( $term ) && isset( $term->term_id ) ) {
+				$term_id = (int) $term->term_id;
+			} elseif ( is_numeric( $term ) ) {
+				$term_id = (int) $term;
+			}
+
+			if ( $term_id && ssp_is_series_private( $term_id ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+}
+
 if ( ! function_exists( 'ssp_can_access_episode' ) ) {
 	/**
 	 * Checks whether the current request may access an episode's media and body text.
@@ -2022,7 +2080,8 @@ if ( ! function_exists( 'ssp_can_access_episode' ) ) {
 	 * Everyone else needs a published (or readable) episode that is not password-blocked;
 	 * visitors who entered the episode password pass through the password cookie. A
 	 * password-protected episode restored to a public feed is not password-blocked,
-	 * because the feed already publishes its media.
+	 * because the feed already publishes its media. Episodes belonging to a private podcast
+	 * are inaccessible to visitors.
 	 *
 	 * @since 3.17.1
 	 *
@@ -2046,6 +2105,10 @@ if ( ! function_exists( 'ssp_can_access_episode' ) ) {
 			return true;
 		}
 
+		if ( ssp_is_private_series_episode( $episode->ID ) ) {
+			return false;
+		}
+
 		$is_password_blocked = post_password_required( $episode )
 			&& ! ssp_episode_feed_includes_password_protected( $episode->ID );
 
@@ -2055,7 +2118,8 @@ if ( ! function_exists( 'ssp_can_access_episode' ) ) {
 		/**
 		 * Filters whether a visitor may access an episode's media and body text.
 		 *
-		 * Not applied to users who can edit the episode or to Castos-authenticated requests.
+		 * Not applied to users who can edit the episode, Castos-authenticated requests, or
+		 * episodes belonging to a private podcast.
 		 *
 		 * @since 3.17.1
 		 *

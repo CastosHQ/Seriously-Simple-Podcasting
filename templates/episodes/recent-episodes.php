@@ -57,7 +57,7 @@ $ssp_episode_repository = ssp_episode_repository();
 						<p class="ssp-recent-episode-post__date"><?php echo esc_html( $date ); ?></p>
 						<?php endif; ?>
 						<?php if ( $show_episode_excerpt ) : ?>
-						<p class="ssp-recent-episode-post__excerpt"><?php echo wp_kses_post( $episode->post_excerpt ) ?></p>
+						<p class="ssp-recent-episode-post__excerpt"><?php echo wp_kses_post( ssp_frontend_controller()->show_private_excerpt_message( $episode->post_excerpt, $episode ) ); ?></p>
 						<?php endif; ?>
 
 

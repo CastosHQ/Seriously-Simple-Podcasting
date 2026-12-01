@@ -383,10 +383,8 @@ class Players_Controller {
 		$template_data = $this->episode_repository->get_player_data( $episodes[0]->ID, get_post() );
 		$template_data = $this->strip_inaccessible_playlist_item( $template_data, $episodes[0] );
 
-		global $wp;
-		$template_data['current_url'] = home_url( $wp->request );
-		$template_data['player_id']   = $player_id;
-		$template_data['class']       = $atts['class'];
+		$template_data['player_id'] = $player_id;
+		$template_data['class']     = $atts['class'];
 
 		if ( in_array( $atts['style'], array( 'light', 'dark' ) ) ) {
 			$template_data['player_mode'] = $atts['style'];
@@ -550,7 +548,7 @@ class Players_Controller {
 		);
 
 		if ( 'video' === $type ) {
-			if ( ! ssp_can_access_episode( get_post( $episode_id ) ) ) {
+			if ( ! ssp_can_access_episode( $episode_id ) ) {
 				return '';
 			}
 

@@ -28,12 +28,45 @@ class Renderer implements Service {
 	use Singleton;
 
 	/**
+	 * Path of the template currently being included.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @var string|null
+	 */
+	private $template_file;
+
+	/**
 	 * Constructor.
 	 *
 	 * @todo Get rid of direct instance creating.
 	 */
 	public function __construct() {
 		return $this;
+	}
+
+	/**
+	 * Includes a template with the supplied data.
+	 *
+	 * The resolved path is stored on the renderer so extracted data cannot replace
+	 * it.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @param string $template_file Template file path.
+	 * @param array  $data          Template data array.
+	 *
+	 * @return void
+	 */
+	private function include_template( $template_file, $data ) {
+		$this->template_file = $template_file;
+
+		try {
+			extract( $data, EXTR_OVERWRITE );
+			include $this->template_file;
+		} finally {
+			$this->template_file = null;
+		}
 	}
 
 	/**
@@ -48,11 +81,10 @@ class Renderer implements Service {
 	 * @todo Change all the places where it's used to the new fetch() function and remove it.
 	 */
 	public function render_deprecated( $data, $template_path ) {
-		extract( $data, EXTR_OVERWRITE );
 		ob_start();
 
 		$template_file = SSP_PLUGIN_PATH . 'templates/' . $template_path . '.php';
-		include $template_file;
+		$this->include_template( $template_file, $data );
 
 		$template_content = ob_get_clean();
 
@@ -122,10 +154,9 @@ class Renderer implements Service {
 			return '';
 		}
 
-		extract( $data, EXTR_OVERWRITE );
 		ob_start();
 
-		include $abs_path;
+		$this->include_template( $abs_path, $data );
 
 		$template_content = (string) ob_get_clean();
 

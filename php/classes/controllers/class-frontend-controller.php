@@ -211,18 +211,78 @@ class Frontend_Controller {
 		add_filter( 'the_content', $filter, 20 );
 		add_filter( 'the_content_rss', $filter, 20 );
 		add_filter( 'comment_text_rss', $filter, 20 );
+		add_filter( 'get_the_excerpt', array( $this, 'show_private_excerpt_message' ), 20, 2 );
 	}
 
 	/**
-	 * Show a message that episode belongs to private podcast.
+	 * Removes the private message filters, so the real content and excerpt are used.
 	 *
-	 * @param $content
+	 * @since 3.18.0
+	 *
+	 * @return array Removed filters, to pass to restore_private_content_filters().
+	 */
+	public function suspend_private_content_filters() {
+		$filters = array(
+			array( 'the_content', array( $this, 'show_private_content_message' ), 1 ),
+			array( 'the_content_rss', array( $this, 'show_private_content_message' ), 1 ),
+			array( 'get_the_excerpt', array( $this, 'show_private_excerpt_message' ), 2 ),
+		);
+
+		$removed = array();
+		foreach ( $filters as $filter ) {
+			if ( remove_filter( $filter[0], $filter[1], 20 ) ) {
+				$removed[] = $filter;
+			}
+		}
+
+		return $removed;
+	}
+
+	/**
+	 * Restores the private message filters removed by suspend_private_content_filters().
+	 *
+	 * @since 3.18.0
+	 *
+	 * @param array $removed Removed filters.
+	 */
+	public function restore_private_content_filters( $removed ) {
+		foreach ( $removed as $filter ) {
+			add_filter( $filter[0], $filter[1], 20, $filter[2] );
+		}
+	}
+
+	/**
+	 * Replaces the excerpt of a private series episode with the private message,
+	 * except for users who can edit the episode.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @param string            $excerpt Excerpt.
+	 * @param \WP_Post|int|null $post    Post the excerpt belongs to; defaults to the current post.
+	 *
+	 * @return string
+	 */
+	public function show_private_excerpt_message( $excerpt, $post = null ) {
+		$post = get_post( $post );
+
+		if ( ! $post || ! in_array( $post->post_type, ssp_post_types(), true ) || current_user_can( 'edit_post', $post->ID ) ) {
+			return $excerpt;
+		}
+
+		return $this->show_private_content_message( $excerpt, $post );
+	}
+
+	/**
+	 * Replaces the content or excerpt of a private series episode with the private message.
+	 *
+	 * @param string            $content Content or excerpt.
+	 * @param \WP_Post|int|null $post   Post the excerpt belongs to; defaults to the current post.
 	 *
 	 * @return mixed|string|void
 	 */
-	public function show_private_content_message( $content ) {
+	public function show_private_content_message( $content, $post = null ) {
 
-		$post = get_post();
+		$post = get_post( $post );
 
 		$ssp_post_types = ssp_post_types();
 
@@ -230,28 +290,10 @@ class Frontend_Controller {
 			return $content;
 		}
 
-		$terms = wp_get_post_terms( $post->ID, ssp_series_taxonomy() );
-
-		if ( ! is_array( $terms ) ) {
-			return $content;
-		}
-
 		$message = __( 'This content is Private. To access this podcast, contact the site owner.', 'seriously-simple-podcasting' );
 
-		// Protect default feed episodes.
-		if ( empty( $terms ) && 'yes' === ssp_get_option( 'is_podcast_private' ) ) {
+		if ( ssp_is_private_series_episode( $post->ID ) ) {
 			return $message;
-		}
-
-		/**
-		 * Protect episodes that belong to series.
-		 *
-		 * @var WP_Term[] $terms
-		 * */
-		foreach ( $terms as $term ) {
-			if ( 'yes' === ssp_get_option( 'is_podcast_private', '', $term->term_id ) ) {
-				return $message;
-			}
 		}
 
 		return $content;

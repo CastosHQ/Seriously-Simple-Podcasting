@@ -205,7 +205,7 @@ class Feed_Handler implements Service {
 	 * @param int $series_id Series term ID.
 	 */
 	public function maybe_protect_private_feed( $series_id ) {
-		if ( 'yes' !== ssp_get_option( 'is_podcast_private', '', $series_id ) ) {
+		if ( ! ssp_is_series_private( $series_id ) ) {
 			return;
 		}
 
@@ -288,16 +288,19 @@ class Feed_Handler implements Service {
 	}
 
 	/**
-	 * Get excluded series.
+	 * Gets the series excluded from the default feed.
+	 *
+	 * Private series are left out separately, in get_feed_query().
 	 *
 	 * @param int $series_id Series term ID.
 	 *
 	 * @return array Array of excluded series slugs.
 	 */
 	public function get_excluded_series( $series_id ) {
-		$exclude_series = array();
+		$exclude_series    = array();
+		$default_series_id = ssp_get_default_series_id();
 
-		if ( $series_id && ssp_get_default_series_id() != $series_id ) {
+		if ( $series_id && intval( $series_id ) !== $default_series_id ) {
 			return $exclude_series;
 		}
 
@@ -308,19 +311,78 @@ class Feed_Handler implements Service {
 			)
 		);
 
-		$default_series_id = ssp_get_default_series_id();
-
 		foreach ( $series as $feed ) {
-			if ( $feed->term_id == $default_series_id ) {
+			if ( (int) $feed->term_id === $default_series_id ) {
 				continue;
 			}
-			$exclude_feed_option = get_option( 'ss_podcasting_exclude_feed_' . $feed->term_id, 'off' );
-			if ( 'on' === $exclude_feed_option ) {
+
+			if ( 'on' === get_option( 'ss_podcasting_exclude_feed_' . $feed->term_id, 'off' ) ) {
 				$exclude_series[] = $feed->slug;
 			}
 		}
 
 		return $exclude_series;
+	}
+
+	/**
+	 * Adds query clauses that leave out episodes of private series. Each private series is
+	 * matched exactly, so public child series keep their episodes. Episodes with no series
+	 * are left out when the plain private option is set.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @param array $args      Query arguments.
+	 * @param int   $series_id Feed series term ID; 0 for the default feed.
+	 *
+	 * @return array Query arguments.
+	 */
+	protected function exclude_private_series( $args, $series_id ) {
+		$feed_series_id = $series_id ? (int) $series_id : ssp_get_default_series_id();
+		$clauses        = array();
+
+		$term_ids = get_terms(
+			array(
+				'taxonomy'   => ssp_series_taxonomy(),
+				'hide_empty' => false,
+				'fields'     => 'ids',
+			)
+		);
+
+		$private_ids = array();
+		if ( is_array( $term_ids ) ) {
+			foreach ( $term_ids as $term_id ) {
+				if ( (int) $term_id !== $feed_series_id && ssp_is_series_private( $term_id ) ) {
+					$private_ids[] = (int) $term_id;
+				}
+			}
+		}
+
+		if ( $private_ids ) {
+			$clauses[] = array(
+				'taxonomy'         => ssp_series_taxonomy(),
+				'field'            => 'term_id',
+				'terms'            => $private_ids,
+				'operator'         => 'NOT IN',
+				'include_children' => false,
+			);
+		}
+
+		if ( ssp_is_series_private( 0 ) ) {
+			$clauses[] = array(
+				'taxonomy' => ssp_series_taxonomy(),
+				'operator' => 'EXISTS',
+			);
+		}
+
+		if ( $clauses ) {
+			// Keep the existing query as one group, so its own relation can't loosen these clauses.
+			if ( ! empty( $args['tax_query'] ) ) {
+				array_unshift( $clauses, $args['tax_query'] );
+			}
+			$args['tax_query'] = array_merge( array( 'relation' => 'AND' ), $clauses ); // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_tax_query
+		}
+
+		return $args;
 	}
 
 
@@ -697,6 +759,7 @@ class Feed_Handler implements Service {
 		$num_posts = ssp_feed_max_episodes( $series_id );
 
 		$args = ssp_episodes( $num_posts, $series_slug, true, 'feed', $exclude_series );
+		$args = $this->exclude_private_series( $args, $series_id );
 
 		if ( ! ssp_feed_includes_password_protected( $series_id ) ) {
 			$args['has_password'] = false;

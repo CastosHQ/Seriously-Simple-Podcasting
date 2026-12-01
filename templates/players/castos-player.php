@@ -145,11 +145,12 @@
 							<?php esc_attr_e( 'Share', 'seriously-simple-podcasting' ) ?>
 						</div>
 						<div class="icons-holder">
-							<a href="https://www.facebook.com/sharer/sharer.php?u=<?php echo esc_attr( $current_url ); ?>&t=<?php echo esc_attr( $episode->post_title ); ?>"
+							<?php $ssp_share_title = html_entity_decode( $episode->post_title, ENT_QUOTES | ENT_HTML5, 'UTF-8' ); ?>
+							<a href="<?php echo esc_url( 'https://www.facebook.com/sharer/sharer.php?u=' . rawurlencode( $current_url ) . '&t=' . rawurlencode( $ssp_share_title ) ); ?>"
 							   target="_blank" rel="noopener noreferrer" class="share-icon facebook" title="<?php esc_attr_e( 'Share on Facebook', 'seriously-simple-podcasting' ) ?>" aria-label="<?php esc_attr_e( 'Share on Facebook', 'seriously-simple-podcasting' ) ?>">
 								<span></span>
 							</a>
-							<a href="https://twitter.com/intent/tweet?text=<?php echo esc_attr( $current_url ); ?>&url=<?php echo esc_attr( $episode->post_title ); ?>"
+							<a href="<?php echo esc_url( 'https://twitter.com/intent/tweet?text=' . rawurlencode( $ssp_share_title ) . '&url=' . rawurlencode( $current_url ) ); ?>"
 							   target="_blank" rel="noopener noreferrer" class="share-icon twitter" title="<?php esc_attr_e( 'Share on Twitter', 'seriously-simple-podcasting' ) ?>" aria-label="<?php esc_attr_e( 'Share on Twitter', 'seriously-simple-podcasting' ) ?>">
 								<span></span>
 							</a>

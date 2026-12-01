@@ -213,12 +213,13 @@ class Elementor_Recent_Episodes_Widget extends Widget_Base {
 	 * Render widget output.
 	 */
 	protected function render() {
-		$template_data = $this->get_settings_for_display();
+		$settings = $this->get_settings_for_display();
 
 		$this->enqueue_style();
-		$episode_repository        = $this->episode_repository();
-		$template_data['episodes'] = $episode_repository->get_episodes_query( $template_data )->get_posts();
-		$template_data             = apply_filters( 'recent_episodes_template_data', $template_data );
+		$episode_repository = $this->episode_repository();
+		$episodes           = $episode_repository->get_episodes_query( $settings )->get_posts();
+
+		$template_data = $this->prepare_recent_episodes_template_data( $settings, $episodes );
 
 		$this->renderer()->render( 'episodes/recent-episodes', $template_data );
 	}

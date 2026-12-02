@@ -71,6 +71,21 @@ class YoastPrivateEpisodeDescriptionsTest extends \Codeception\TestCase\WPTestCa
 		$this->assertSame( $this->replacements(), $this->applyReplacements( $episode_id ) );
 	}
 
+	public function testUppercasePrivateEpisodeVariablesAreEmptyForVisitors() {
+		$episode_id   = $this->createPrivateSeriesEpisode();
+		$replacements = array(
+			'%%EXCERPT%%'      => self::EXCERPT,
+			'%%Excerpt_Only%%' => self::EXCERPT,
+			'%%POST_CONTENT%%' => self::CONTENT,
+		);
+
+		$replacements = apply_filters( 'wpseo_replacements', $replacements, (object) get_post( $episode_id )->to_array() );
+
+		$this->assertSame( '', $replacements['%%EXCERPT%%'] );
+		$this->assertSame( '', $replacements['%%Excerpt_Only%%'] );
+		$this->assertSame( '', $replacements['%%POST_CONTENT%%'] );
+	}
+
 	public function testPrivateEpisodeVariablesAreEmptyForLoggedInUsersWhoCannotEditIt() {
 		$episode_id = $this->createPrivateSeriesEpisode();
 		wp_set_current_user( self::factory()->user->create( array( 'role' => 'author' ) ) );

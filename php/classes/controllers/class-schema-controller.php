@@ -142,8 +142,9 @@ class Schema_Controller {
 			return $replacements;
 		}
 
-		foreach ( self::CONTENT_VARIABLES as $variable ) {
-			if ( isset( $replacements[ $variable ] ) ) {
+		// Yoast matches variables case-insensitively but keeps their case in the keys.
+		foreach ( array_keys( $replacements ) as $variable ) {
+			if ( in_array( strtolower( $variable ), self::CONTENT_VARIABLES, true ) ) {
 				$replacements[ $variable ] = '';
 			}
 		}

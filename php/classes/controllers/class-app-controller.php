@@ -27,10 +27,6 @@ use SeriouslySimplePodcasting\Helpers\Log_Helper;
 use SeriouslySimplePodcasting\Integrations\Blocks\Castos_Blocks;
 use SeriouslySimplePodcasting\Presenters\Episode_List_Presenter;
 use SeriouslySimplePodcasting\Integrations\Elementor\Elementor_Widgets;
-use SeriouslySimplePodcasting\Integrations\LifterLMS\LifterLMS_Integrator;
-use SeriouslySimplePodcasting\Integrations\Memberpress\Memberpress_Integrator;
-use SeriouslySimplePodcasting\Integrations\Paid_Memberships_Pro\Paid_Memberships_Pro_Integrator;
-use SeriouslySimplePodcasting\Integrations\Woocommerce\WC_Memberships_Integrator;
 use SeriouslySimplePodcasting\Interfaces\Service;
 use SeriouslySimplePodcasting\Renderers\Renderer;
 use SeriouslySimplePodcasting\Renderers\Settings_Renderer;
@@ -449,7 +445,7 @@ class App_Controller {
 			new Elementor_Widgets();
 		}
 
-		// Yoast Schema integration.
+		// Yoast SEO integration.
 		new Schema_Controller( $this->episode_repository );
 
 		// Membership integrations.

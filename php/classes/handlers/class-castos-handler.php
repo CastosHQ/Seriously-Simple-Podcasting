@@ -875,6 +875,8 @@ class Castos_Handler implements Service {
 		}
 
 		$this->logger->log( 'Podcast data successfully uploaded to Castos' );
+		// The push can link the podcast, so the next connection check must see a fresh list.
+		$this->clear_podcasts_cache();
 		$this->update_response( 'status', 'success' );
 		$this->update_response( 'message', 'Podcast data successfully uploaded to Castos' );
 
@@ -886,13 +888,39 @@ class Castos_Handler implements Service {
 	 * @return API_Podcast[]
 	 */
 	public function get_podcast_items() {
+		$podcast_list = $this->get_podcast_list();
+
+		return null === $podcast_list ? array() : $this->build_podcast_items( $podcast_list );
+	}
+
+	/**
+	 * Gets the raw Castos podcast list, or null when it can't be fetched.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @return array|null
+	 */
+	protected function get_podcast_list() {
 		$podcasts = $this->get_podcasts();
-		$items    = array();
 		if ( ! isset( $podcasts['data']['podcast_list'] ) || ! is_array( $podcasts['data']['podcast_list'] ) ) {
-			return $items;
+			return null;
 		}
 
-		foreach ( $podcasts['data']['podcast_list'] as $data ) {
+		return $podcasts['data']['podcast_list'];
+	}
+
+	/**
+	 * Builds podcast entities from a raw Castos podcast list.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @param array $podcast_list Raw Castos podcast list.
+	 *
+	 * @return API_Podcast[]
+	 */
+	protected function build_podcast_items( $podcast_list ) {
+		$items = array();
+		foreach ( $podcast_list as $data ) {
 			$items[] = new API_Podcast( $data );
 		}
 
@@ -1012,12 +1040,13 @@ class Castos_Handler implements Service {
 			return false;
 		}
 
-		$podcasts = $this->get_podcasts();
-		if ( ! isset( $podcasts['data']['podcast_list'] ) || ! is_array( $podcasts['data']['podcast_list'] ) ) {
+		// One snapshot for both checks, so an expiry between two reads can't unlock it.
+		$podcast_list = $this->get_podcast_list();
+		if ( null === $podcast_list ) {
 			return true;
 		}
 
-		return null !== $this->get_podcast_by_series( $series_id );
+		return null !== $this->find_podcast_by_series( $this->build_podcast_items( $podcast_list ), $series_id );
 	}
 
 	/**
@@ -1026,8 +1055,20 @@ class Castos_Handler implements Service {
 	 * @return API_Podcast|null
 	 */
 	public function get_podcast_by_series( $series_id ) {
-		$podcasts = $this->get_podcast_items();
+		return $this->find_podcast_by_series( $this->get_podcast_items(), $series_id );
+	}
 
+	/**
+	 * Finds the Castos podcast linked to a series.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @param API_Podcast[] $podcasts  Castos podcasts.
+	 * @param int           $series_id Series ID.
+	 *
+	 * @return API_Podcast|null
+	 */
+	protected function find_podcast_by_series( $podcasts, $series_id ) {
 		foreach ( $podcasts as $podcast ) {
 			if ( $series_id === $podcast->series_id ) {
 				return $podcast;

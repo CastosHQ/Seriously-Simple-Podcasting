@@ -918,6 +918,42 @@ class CastosHandlerTest extends \Codeception\TestCase\WPTestCase {
 		$this->assertSame( $expected, $handler->is_series_connected( 7 ) );
 	}
 
+	/**
+	 * The link check reads the podcast list once, so a failed second read
+	 * can't make a linked podcast look unlinked.
+	 */
+	public function testIsSeriesConnectedReadsOneSnapshot() {
+		$handler = $this->getMockBuilder( Castos_Handler::class )
+			->disableOriginalConstructor()
+			->onlyMethods( array( 'get_podcasts' ) )
+			->getMock();
+		$handler->expects( $this->once() )
+			->method( 'get_podcasts' )
+			->willReturnOnConsecutiveCalls(
+				array( 'data' => array( 'podcast_list' => array( array( 'id' => 42, 'series_id' => 7 ) ) ) ),
+				array( 'status' => 'error' )
+			);
+
+		$this->assertTrue( $handler->is_series_connected( 7 ) );
+	}
+
+	/**
+	 * A successful series push clears the cached podcast list, since the push
+	 * can link the podcast.
+	 */
+	public function testSuccessfulPushClearsPodcastListCache() {
+		$series_id = $this->create_series();
+		set_transient( Castos_Handler::TRANSIENT_PODCASTS, array( 'data' => array( 'podcast_list' => array() ) ), MINUTE_IN_SECONDS );
+		$this->series_reply = array(
+			'response' => array( 'code' => 200 ),
+			'body'     => wp_json_encode( array( 'status' => true ) ),
+		);
+
+		$this->castos_handler->update_podcast_data( $this->push_data( $series_id ) );
+
+		$this->assertFalse( get_transient( Castos_Handler::TRANSIENT_PODCASTS ) );
+	}
+
 	public function series_connection_cases() {
 		$linked   = array( 'data' => array( 'podcast_list' => array( array( 'id' => 42, 'series_id' => 7 ) ) ) );
 		$unlinked = array( 'data' => array( 'podcast_list' => array( array( 'id' => 43, 'series_id' => 8 ) ) ) );

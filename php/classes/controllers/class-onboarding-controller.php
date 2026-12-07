@@ -102,9 +102,19 @@ class Onboarding_Controller {
 		}
 	}
 
-	public function enqueue_scripts() {
+	/**
+	 * Checks whether the current screen is an onboarding page.
+	 *
+	 * @return bool
+	 */
+	public static function is_onboarding_screen() {
 		$screen = get_current_screen();
-		if ( false !== strpos( $screen->base, self::ONBOARDING_BASE_SLUG ) ) {
+
+		return $screen && false !== strpos( $screen->base, self::ONBOARDING_BASE_SLUG );
+	}
+
+	public function enqueue_scripts() {
+		if ( self::is_onboarding_screen() ) {
 			wp_enqueue_media();
 			wp_enqueue_script(
 				'ssp-onboarding',

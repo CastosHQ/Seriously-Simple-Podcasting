@@ -109,6 +109,10 @@ class Admin_Controller {
 	 * @return void
 	 */
 	public function render_ssp_info_section(): void {
+		if ( Onboarding_Controller::is_onboarding_screen() ) {
+			return;
+		}
+
 		if ( ! $this->is_ssp_admin_page() || $this->is_any_post_page() ) {
 			return;
 		}

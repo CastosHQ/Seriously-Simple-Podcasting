@@ -46,6 +46,15 @@ class Episode_Repository implements Service {
 	const META_SYNC_ERROR = 'ssp_sync_episode_error';
 
 	/**
+	 * Default maximum number of episodes a playlist returns per page (filter `ssp_podcast_playlist_max_limit`).
+	 *
+	 * @since 3.18.0
+	 *
+	 * @var int
+	 */
+	const MAX_PLAYLIST_LIMIT = 100;
+
+	/**
 	 * Feed handler instance.
 	 *
 	 * @var Feed_Handler
@@ -72,6 +81,62 @@ class Episode_Repository implements Service {
 		$this->db = $wpdb;
 	}
 
+
+	/**
+	 * Stores an episode's resolved GUID if it has no authoritative GUID yet.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @param int               $post_id Episode post ID.
+	 * @param string|false|null $guid    GUID to store; null resolves the unfiltered published value.
+	 *
+	 * @return void
+	 */
+	public function maybe_store_episode_guid( $post_id, $guid = null ) {
+		if ( get_post_meta( $post_id, 'ssp_episode_guid', true ) ) {
+			return;
+		}
+
+		if ( null === $guid ) {
+			$guid = ssp_get_raw_episode_guid( $post_id );
+		}
+
+		if ( $guid ) {
+			update_post_meta( $post_id, 'ssp_episode_guid', wp_slash( $guid ) );
+		}
+	}
+
+	/**
+	 * Stores the published GUID or generates one for a new episode.
+	 *
+	 * An episode already on Castos is published, so it keeps its legacy GUID
+	 * (the WordPress post GUID when it has no GUID meta) instead of a new one.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @param int $post_id Episode post ID.
+	 *
+	 * @return void
+	 */
+	public function ensure_episode_guid( $post_id ) {
+		if ( get_post_meta( $post_id, 'ssp_episode_guid', true ) ) {
+			return;
+		}
+
+		$episode = get_post( $post_id );
+		if ( ! $episode ) {
+			return;
+		}
+
+		if ( get_post_meta( $post_id, 'ssp_original_guid', true )
+			|| get_post_meta( $post_id, 'ssp_guid', true )
+			|| get_post_meta( $post_id, 'podmotor_episode_id', true ) ) {
+			$this->maybe_store_episode_guid( $post_id );
+			return;
+		}
+
+		$this->maybe_store_episode_guid( $post_id, ssp_generate_episode_guid( $episode ) );
+	}
 
 	/**
 	 * Get scheduled episodes.
@@ -155,14 +220,14 @@ class Episode_Repository implements Service {
 	 * @return Failed_Sync_Episode[]
 	 */
 	public function get_failed_sync_episodes() {
-		$episode_ids = ssp_episode_ids();
+		$episode_ids = array_filter( array_map( 'absint', ssp_episode_ids() ) );
 
 		if ( empty( $episode_ids ) ) {
 			return array();
 		}
 
 		$episode_ids = implode( ',', $episode_ids );
-		$domain      = parse_url( $this->site_url, PHP_URL_HOST );
+		$domain      = (string) parse_url( $this->site_url, PHP_URL_HOST );
 
 		$query = "SELECT pm.post_id,
        					pm.meta_value AS `audio_file`,
@@ -173,10 +238,11 @@ class Episode_Repository implements Service {
          			LEFT JOIN {$this->db->postmeta} as pm3 ON pm.post_id = pm3.post_id AND pm3.meta_key = 'podmotor_episode_id'
 					WHERE pm.post_id IN ( $episode_ids ) AND pm.meta_key = 'audio_file'
 					GROUP BY pm.post_id, podmotor_file_id
-					HAVING audio_file > '' AND audio_file NOT LIKE '%$domain%' AND
+					HAVING audio_file > '' AND audio_file NOT LIKE %s AND
 					       ( podmotor_file_id IS NULL OR podmotor_file_id = '' OR
 					       podmotor_episode_id IS NULL OR podmotor_episode_id = '' )
 					ORDER BY pm.post_id";
+		$query = $this->db->prepare( $query, '%' . $this->db->esc_like( $domain ) . '%' );
 
 		$res = $this->db->get_results( $query );
 
@@ -239,6 +305,50 @@ class Episode_Repository implements Service {
 	}
 
 	/**
+	 * Gets the number of episodes per playlist page, from 1 to the playlist maximum.
+	 *
+	 * A limit of zero or below falls back to 10, or to the playlist maximum when that is lower.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @param mixed $limit Requested limit.
+	 *
+	 * @return int
+	 */
+	protected function get_playlist_limit( $limit ) {
+		$limit = (int) $limit;
+
+		if ( $limit <= 0 ) {
+			$limit = 10;
+		}
+
+		return min( $limit, $this->get_playlist_max_limit() );
+	}
+
+	/**
+	 * Gets the maximum number of episodes a playlist returns per page.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @return int
+	 */
+	protected function get_playlist_max_limit() {
+		/**
+		 * Filters the maximum number of episodes a playlist returns per page.
+		 *
+		 * A value that is not a whole number of 1 or more is ignored and the default is used.
+		 *
+		 * @since 3.18.0
+		 *
+		 * @param int $max_limit Maximum number of episodes per page. Default 100.
+		 */
+		$max_limit = apply_filters( 'ssp_podcast_playlist_max_limit', self::MAX_PLAYLIST_LIMIT );
+		$max_limit = is_bool( $max_limit ) ? false : filter_var( $max_limit, FILTER_VALIDATE_INT, array( 'options' => array( 'min_range' => 1 ) ) );
+
+		return false === $max_limit ? self::MAX_PLAYLIST_LIMIT : $max_limit;
+	}
+
+	/**
 	 * @param array $atts
 	 *
 	 * @return int[]|\WP_Post[]
@@ -251,12 +361,12 @@ class Episode_Repository implements Service {
 		$query_args = array(
 			'post_status'         => 'publish',
 			'post_type'           => $podcast_post_types,
-			'posts_per_page'      => (int) $atts['limit'] > 0 ? $atts['limit'] : 10,
+			'posts_per_page'      => $this->get_playlist_limit( $atts['limit'] ),
 			'order'               => $atts['order'],
 			'orderby'             => $atts['orderby'],
 			'ignore_sticky_posts' => true,
-			'post__in'            => $atts['include'],
-			'post__not_in'        => $atts['exclude'],
+			'post__in'            => is_array( $atts['include'] ) ? $atts['include'] : array(),
+			'post__not_in'        => is_array( $atts['exclude'] ) ? $atts['exclude'] : array(),
 			'paged'               => $atts['page'] > 0 ? $atts['page'] : 1,
 		);
 
@@ -270,7 +380,7 @@ class Episode_Repository implements Service {
 		);
 
 		// Limit query to episodes in defined series only
-		if ( $atts['series'] ) {
+		if ( $atts['series'] && is_string( $atts['series'] ) ) {
 			$series_arr = strpos( $atts['series'], ',' ) ? explode( ',', $atts['series'] ) : (array) $atts['series'];
 
 			foreach ( $series_arr as $series ) {
@@ -676,9 +786,7 @@ class Episode_Repository implements Service {
 			$episode_duration = get_post_meta( $id, 'duration', true );
 			$current_url      = get_permalink( $current_post->ID );
 
-			if ( ssp_episode_passthrough_required( $id ) ) {
-				$audio_file = $this->get_passthrough_url( $id );
-			}
+			$audio_file      = $this->get_player_url( $id, $audio_file );
 			$album_art       = $this->get_album_art( $id, 'thumbnail' );
 			$podcast_title   = $this->get_podcast_title( $id );
 			$feed_url        = $this->get_feed_url( $id );
@@ -719,6 +827,54 @@ class Episode_Repository implements Service {
 		$format    = apply_filters( 'ssp_date_format', $format );
 
 		return date( $format, $timestamp );
+	}
+
+	/**
+	 * Get the unescaped media URL used by episode players.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @param int         $episode_id Episode ID.
+	 * @param string|null $enclosure  Previously retrieved enclosure, if available.
+	 * @return string
+	 */
+	public function get_player_url( $episode_id, $enclosure = null ) {
+		if ( ssp_episode_passthrough_required( $episode_id ) ) {
+			// The download link is HTML-escaped; players escape the URL on output.
+			$passthrough_url = html_entity_decode( $this->get_passthrough_url( $episode_id ), ENT_QUOTES, 'UTF-8' );
+
+			return $this->add_video_extension_arg( $episode_id, $passthrough_url );
+		}
+
+		return null === $enclosure ? $this->get_enclosure( $episode_id ) : $enclosure;
+	}
+
+	/**
+	 * Add the video file extension to a plain-permalink passthrough URL.
+	 *
+	 * WordPress renders a video player only when the source URL ends in a video extension,
+	 * which the `?podcast_episode=` passthrough URL doesn't have.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @param int    $episode_id      Episode ID.
+	 * @param string $passthrough_url Passthrough URL for the episode.
+	 * @return string
+	 */
+	private function add_video_extension_arg( $episode_id, $passthrough_url ) {
+		if ( ! $passthrough_url || get_option( 'permalink_structure' ) || 'video' !== $this->get_episode_type( $episode_id ) ) {
+			return $passthrough_url;
+		}
+
+		$path      = wp_parse_url( $this->get_enclosure( $episode_id ), PHP_URL_PATH );
+		$file_type = wp_check_filetype( $path ? $path : '', wp_get_mime_types() );
+		$extension = strtolower( (string) $file_type['ext'] );
+
+		if ( ! in_array( $extension, wp_get_video_extensions(), true ) ) {
+			return $passthrough_url;
+		}
+
+		return add_query_arg( 'ssp_video_file', 'video.' . $extension, $passthrough_url );
 	}
 
 	/**

@@ -506,23 +506,27 @@ if ( ! function_exists( 'ssp_episodes' ) ) {
 			);
 		}
 
+		$tax_query = array();
+
+		if ( $series && ssp_get_default_series_slug() !== $series ) {
+			$tax_query[] = array(
+				'taxonomy' => ssp_series_taxonomy(),
+				'field'    => 'slug',
+				'terms'    => esc_attr( $series ),
+			);
+		}
+
 		if ( $exclude_series ) {
-			$args['tax_query'] = array(
-				array(
-					'taxonomy' => ssp_series_taxonomy(),
-					'field'    => 'slug',
-					'terms'    => $exclude_series,
-					'operator' => 'NOT IN',
-				),
+			$tax_query[] = array(
+				'taxonomy' => ssp_series_taxonomy(),
+				'field'    => 'slug',
+				'terms'    => $exclude_series,
+				'operator' => 'NOT IN',
 			);
-		} elseif ( $series && $series != ssp_get_default_series_slug() ) {
-			$args['tax_query'] = array(
-				array(
-					'taxonomy' => ssp_series_taxonomy(),
-					'field'    => 'slug',
-					'terms'    => esc_attr( $series ),
-				),
-			);
+		}
+
+		if ( $tax_query ) {
+			$args['tax_query'] = $tax_query;
 		}
 
 		$args = apply_filters( 'ssp_episode_query_args', $args, $context );
@@ -531,21 +535,7 @@ if ( ! function_exists( 'ssp_episodes' ) ) {
 			return $args;
 		}
 
-		// Todo: investigate if cache works correctly. For example, for different $n.
-		// Todo: Also, can it lead to the fatal errors if there are too many $posts?
-		// Todo: Should we remove or improve the cache here?
-		// Do we have anything in the cache here?
-		$key   = 'episodes_' . $series;
-		$group = 'ssp';
-		$posts = wp_cache_get( $key, $group );
-
-		// If nothing in cache then fetch episodes again and store in cache.
-		if ( false === $posts ) {
-			$posts = get_posts( $args );
-			wp_cache_add( $key, $posts, $group, HOUR_IN_SECONDS * 12 );
-		}
-
-		return $posts;
+		return get_posts( $args );
 	}
 }
 
@@ -865,34 +855,6 @@ if ( ! function_exists( 'ssp_get_external_rss_being_imported' ) ) {
 	}
 }
 
-if ( ! function_exists( 'ssp_download_remote_file' ) ) {
-	/**
-	 * Takes an external file and downloads it to the server
-	 *
-	 * @param string $remote_file
-	 * @param string $extension_override override the default extension
-	 *
-	 * @return bool|mixed file_path.
-	 */
-	function ssp_download_remote_file( $remote_file = '', $extension_override = '' ) {
-
-		$response = false;
-		if ( ! empty( $remote_file ) ) {
-			$remote_file_info = pathinfo( $remote_file );
-			$file_path        = ssp_get_upload_directory() . $remote_file_info['basename'];
-			if ( ! empty( $extension_override ) ) {
-				$file_path = $file_path . '.' . $extension_override;
-			}
-			$complete = ssp_download_file( $remote_file, $file_path );
-			if ( $complete ) {
-				$response = $file_path;
-			}
-		}
-
-		return $response;
-	}
-}
-
 if ( ! function_exists( 'ssp_download_file' ) ) {
 	/**
 	 * Download external file in chunks
@@ -900,9 +862,13 @@ if ( ! function_exists( 'ssp_download_file' ) ) {
 	 * @param $file_source
 	 * @param $file_target
 	 *
+	 * @deprecated 3.18.0
+	 *
 	 * @return bool
 	 */
 	function ssp_download_file( $file_source, $file_target ) {
+		_deprecated_function( __FUNCTION__, '3.18.0' );
+
 		$rh = fopen( $file_source, 'rb' );
 		$wh = fopen( $file_target, 'wb' );
 		if ( ! $rh || ! $wh ) {
@@ -1402,6 +1368,28 @@ if ( ! function_exists( 'ssp_get_option' ) ) {
 	}
 }
 
+if ( ! function_exists( 'ssp_get_podcast_guid' ) ) {
+	/**
+	 * Retrieves the podcast's own GUID, or an empty string if it has none.
+	 * Only the default podcast falls back to the legacy unsuffixed option.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @param int $series_id Series term ID; 0 for the legacy no-term podcast.
+	 *
+	 * @return string
+	 */
+	function ssp_get_podcast_guid( $series_id ) {
+		$guid = ssp_get_option( 'data_guid', '', $series_id );
+
+		if ( ! $guid && $series_id && ssp_get_default_series_id() === intval( $series_id ) ) {
+			$guid = get_option( 'ss_podcasting_data_guid', '' );
+		}
+
+		return (string) $guid;
+	}
+}
+
 /**
  * Get the SSP option
  */
@@ -1537,11 +1525,29 @@ if ( ! function_exists( 'ssp_series_slug' ) ) {
 			return $slug;
 		}
 
-		$is_existing_user = count( ssp_episodes() ) > 0;
-
-		$slug = $is_existing_user ? ssp_series_taxonomy() : CPT_Podcast_Handler::DEFAULT_SERIES_SLUG;
+		$slug = ssp_has_episodes() ? ssp_series_taxonomy() : CPT_Podcast_Handler::DEFAULT_SERIES_SLUG;
 
 		return apply_filters( 'ssp_series_slug', $slug );
+	}
+}
+
+if ( ! function_exists( 'ssp_has_episodes' ) ) {
+	/**
+	 * Checks whether at least one published episode exists, fetching a single ID only.
+	 *
+	 * @return bool
+	 * @since 3.18.0
+	 */
+	function ssp_has_episodes() {
+		$args = ssp_episodes( 1, '', true );
+
+		if ( ! $args ) {
+			return false;
+		}
+
+		$args['fields'] = 'ids';
+
+		return (bool) get_posts( $args );
 	}
 }
 
@@ -1607,7 +1613,10 @@ if ( ! function_exists( 'ssp_player' ) ) {
 			$post_id = $post->ID;
 		}
 
-		return ssp_frontend_controller()->audio_player( '', $post_id );
+		$frontend = ssp_frontend_controller();
+		$file     = $frontend->episode_repository->get_player_url( $post_id );
+
+		return $frontend->audio_player( $file, $post_id );
 	}
 }
 
@@ -1739,8 +1748,9 @@ if ( ! function_exists( 'ssp_get_podcasts' ) ) {
 		$args = apply_filters( 'ssp_get_podcasts_args', $args, $hide_empty, $additional_args );
 
 		$taxonomy = ssp_series_taxonomy();
-		// Create cache key based on taxonomy + filtered arguments.
-		$cache_key   = 'ssp_podcasts_' . $taxonomy . '_' . md5( serialize( $args ) );
+		// Key by taxonomy, filtered arguments and the terms' last change, so a created,
+		// edited or deleted podcast is never missing from or stale in the cached list.
+		$cache_key   = 'ssp_podcasts_' . $taxonomy . '_' . md5( serialize( $args ) ) . '_' . wp_cache_get_last_changed( 'terms' );
 		$cache_group = 'ssp';
 		$podcasts    = wp_cache_get( $cache_key, $cache_group );
 
@@ -2009,6 +2019,60 @@ if ( ! function_exists( 'ssp_series_passthrough_required' ) ) {
 	}
 }
 
+if ( ! function_exists( 'ssp_is_series_private' ) ) {
+	/**
+	 * Checks whether a series is set to private. Series ID 0 reads the plain private option,
+	 * which applies to legacy episodes with no series term.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @param int $series_id Series term ID.
+	 *
+	 * @return bool
+	 */
+	function ssp_is_series_private( $series_id ) {
+		return 'yes' === ssp_get_option( 'is_podcast_private', '', $series_id );
+	}
+}
+
+if ( ! function_exists( 'ssp_is_private_series_episode' ) ) {
+	/**
+	 * Checks whether any assigned series has its suffixed private option enabled, or whether a legacy episode with no series term has the plain private option enabled.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @param int $episode_id Episode ID.
+	 *
+	 * @return bool
+	 */
+	function ssp_is_private_series_episode( $episode_id ) {
+		$terms = wp_get_post_terms( $episode_id, ssp_series_taxonomy() );
+
+		if ( ! is_array( $terms ) ) {
+			return false;
+		}
+
+		if ( empty( $terms ) ) {
+			return ssp_is_series_private( 0 );
+		}
+
+		foreach ( $terms as $term ) {
+			$term_id = 0;
+			if ( is_object( $term ) && isset( $term->term_id ) ) {
+				$term_id = (int) $term->term_id;
+			} elseif ( is_numeric( $term ) ) {
+				$term_id = (int) $term;
+			}
+
+			if ( $term_id && ssp_is_series_private( $term_id ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+}
+
 if ( ! function_exists( 'ssp_can_access_episode' ) ) {
 	/**
 	 * Checks whether the current request may access an episode's media and body text.
@@ -2017,7 +2081,8 @@ if ( ! function_exists( 'ssp_can_access_episode' ) ) {
 	 * Everyone else needs a published (or readable) episode that is not password-blocked;
 	 * visitors who entered the episode password pass through the password cookie. A
 	 * password-protected episode restored to a public feed is not password-blocked,
-	 * because the feed already publishes its media.
+	 * because the feed already publishes its media. Episodes belonging to a private podcast
+	 * are inaccessible to visitors.
 	 *
 	 * @since 3.17.1
 	 *
@@ -2041,6 +2106,10 @@ if ( ! function_exists( 'ssp_can_access_episode' ) ) {
 			return true;
 		}
 
+		if ( ssp_is_private_series_episode( $episode->ID ) ) {
+			return false;
+		}
+
 		$is_password_blocked = post_password_required( $episode )
 			&& ! ssp_episode_feed_includes_password_protected( $episode->ID );
 
@@ -2050,7 +2119,8 @@ if ( ! function_exists( 'ssp_can_access_episode' ) ) {
 		/**
 		 * Filters whether a visitor may access an episode's media and body text.
 		 *
-		 * Not applied to users who can edit the episode or to Castos-authenticated requests.
+		 * Not applied to users who can edit the episode, Castos-authenticated requests, or
+		 * episodes belonging to a private podcast.
 		 *
 		 * @since 3.17.1
 		 *
@@ -2230,11 +2300,42 @@ if ( ! function_exists( 'ssp_feed_max_episodes' ) ) {
 }
 
 
+if ( ! function_exists( 'ssp_get_raw_episode_guid' ) ) {
+	/**
+	 * Resolves an episode GUID without filtering or writing meta.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @param int $episode_id Episode ID.
+	 *
+	 * @return string The resolved episode GUID.
+	 */
+	function ssp_get_raw_episode_guid( $episode_id = 0 ) {
+		if ( ! $episode_id ) {
+			$episode_id = get_the_ID();
+		}
+
+		$guid = get_post_meta( $episode_id, 'ssp_episode_guid', true );
+		if ( $guid ) {
+			return $guid;
+		}
+
+		$original_guid = get_post_meta( $episode_id, 'ssp_original_guid', true );
+		if ( ! empty( $original_guid ) ) {
+			return $original_guid;
+		}
+
+		$guid = get_post_meta( $episode_id, 'ssp_guid', true );
+		return $guid ? $guid : get_the_guid( $episode_id );
+	}
+}
+
 if ( ! function_exists( 'ssp_episode_guid' ) ) {
 	/**
 	 * Gets the episode guid.
 	 *
 	 * @since 3.13.0
+	 * @since 3.18.0 Resolves the authoritative GUID without writing meta.
 	 *
 	 * @param int $episode_id Episode ID.
 	 *
@@ -2245,19 +2346,7 @@ if ( ! function_exists( 'ssp_episode_guid' ) ) {
 			$episode_id = get_the_ID();
 		}
 
-		// Check for original GUID from RSS import first
-		$original_guid = get_post_meta( $episode_id, 'ssp_original_guid', true );
-		if ( ! empty( $original_guid ) ) {
-			return apply_filters( 'ssp/episode/guid', $original_guid, $episode_id );
-		}
-
-		$guid = get_post_meta( $episode_id, 'ssp_guid', true );
-		if ( ! $guid ) {
-			$guid = get_the_guid( $episode_id );
-			update_post_meta( $episode_id, 'ssp_guid', $guid );
-		}
-
-		return apply_filters( 'ssp/episode/guid', $guid, $episode_id );
+		return apply_filters( 'ssp/episode/guid', ssp_get_raw_episode_guid( $episode_id ), $episode_id );
 	}
 }
 

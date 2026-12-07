@@ -67,10 +67,6 @@ if ( ! isset( $turbo_post_count ) || $turbo_post_count <= 10 ) : ?>
 
 if ( $episode_image ) : ?>
 	<itunes:image href="<?php echo esc_url( $episode_image ); ?>"></itunes:image>
-	<ssp:image>
-		<ssp:url><?php echo esc_url( $episode_image ); ?></ssp:url>
-		<ssp:title><?php echo esc_xml( $title ); ?></ssp:title>
-	</ssp:image>
 <?php endif;
 
 ?>
@@ -92,7 +88,8 @@ if ( $episode_image ) : ?>
 	<googleplay:block><?php echo esc_xml( $block_flag ); ?></googleplay:block>
 <?php
 
-if ( $transcript_url && $transcript_mime ) : ?>
+if ( ! empty( $transcript_url ) && ! empty( $transcript_mime ) ) :
+	?>
 	<podcast:transcript url="<?php echo esc_url( $transcript_url ) ?>" type="<?php echo esc_attr( $transcript_mime ) ?>"/>
 <?php endif;
 

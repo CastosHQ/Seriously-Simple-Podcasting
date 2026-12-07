@@ -74,6 +74,13 @@ class Series_Handler implements Service {
 	protected $default_series_id;
 
 	/**
+	 * Whether this handler is creating the default series term.
+	 *
+	 * @var bool
+	 */
+	protected $creating_default_series = false;
+
+	/**
 	 * Series_Handler constructor.
 	 *
 	 * @param Admin_Notifications_Handler $notices_handler     Admin notifications handler instance.
@@ -93,12 +100,14 @@ class Series_Handler implements Service {
 	}
 
 	/**
-	 * Register taxonomies
+	 * Registers the series taxonomy and podcast tags for every podcast post type.
+	 *
+	 * The post types are not verified, so types registered later on `init` still get the taxonomy.
 	 *
 	 * @return void
 	 */
 	public function register_taxonomy() {
-		$podcast_post_types = ssp_post_types();
+		$podcast_post_types = ssp_post_types( true, false );
 
 		$args = $this->get_series_args();
 		$this->register_series_taxonomy( $podcast_post_types, $args );
@@ -323,6 +332,17 @@ class Series_Handler implements Service {
 	}
 
 	/**
+	 * Report whether the default series term is being created.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @return bool
+	 */
+	public function is_creating_default_series() {
+		return $this->creating_default_series;
+	}
+
+	/**
 	 * @return int
 	 */
 	public function default_series_id() {
@@ -356,6 +376,8 @@ class Series_Handler implements Service {
 	}
 
 	/**
+	 * Return the existing default series or create one and assign its settings.
+	 *
 	 * @return int|null
 	 */
 	protected function create_default_series() {
@@ -370,7 +392,13 @@ class Series_Handler implements Service {
 		$old_default_title = ssp_get_option( 'data_title' );
 		$title             = $old_default_title ?: get_bloginfo( 'name' );
 		$title             = $title ?: __( 'The First Podcast', 'seriously-simple-podcasting' );
-		$series_id         = $this->create_default_series_term( $title );
+
+		$this->creating_default_series = true;
+		try {
+			$series_id = $this->create_default_series_term( $title );
+		} finally {
+			$this->creating_default_series = false;
+		}
 
 		if ( $series_id ) {
 			// Copy settings only for existing users

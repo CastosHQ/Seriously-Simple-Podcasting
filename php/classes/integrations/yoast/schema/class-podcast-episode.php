@@ -56,6 +56,10 @@ class PodcastEpisode extends Abstract_Schema_Piece {
 	 * @return array
 	 */
 	public function generate() {
+		if ( ! ssp_can_access_episode( $this->context->post ) ) {
+			return array();
+		}
+
 		$enclosure = $this->episode_repository->get_enclosure( $this->context->post->ID );
 		if ( ! $enclosure ) {
 			return array();

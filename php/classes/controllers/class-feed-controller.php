@@ -9,6 +9,7 @@ namespace SeriouslySimplePodcasting\Controllers;
 
 use SeriouslySimplePodcasting\Handlers\Feed_Handler;
 use SeriouslySimplePodcasting\Renderers\Renderer;
+use SeriouslySimplePodcasting\Repositories\Episode_Repository;
 use SeriouslySimplePodcasting\Traits\Useful_Variables;
 
 // Exit if accessed directly.
@@ -50,16 +51,25 @@ class Feed_Controller {
 	protected $renderer;
 
 	/**
+	 * Episode repository instance.
+	 *
+	 * @var Episode_Repository
+	 */
+	protected $episode_repository;
+
+	/**
 	 * Feed_Controller constructor.
 	 *
-	 * @param Feed_Handler $feed_handler Handler for feed operations.
-	 * @param Renderer     $renderer     Renderer instance for rendering views.
+	 * @param Feed_Handler       $feed_handler       Handler for feed operations.
+	 * @param Renderer           $renderer           Renderer instance for rendering views.
+	 * @param Episode_Repository $episode_repository Repository for episode data.
 	 */
-	public function __construct( $feed_handler, $renderer ) {
+	public function __construct( $feed_handler, $renderer, $episode_repository ) {
 		$this->init_useful_variables();
 
-		$this->feed_handler = $feed_handler;
-		$this->renderer     = $renderer;
+		$this->feed_handler       = $feed_handler;
+		$this->renderer           = $renderer;
+		$this->episode_repository = $episode_repository;
 
 		$this->bootstrap();
 	}
@@ -82,6 +92,29 @@ class Feed_Controller {
 
 		// Keep password-protected episodes out of core's series feed. Core already omits their enclosures.
 		add_action( 'pre_get_posts', array( $this, 'exclude_password_protected_from_series_feed' ) );
+
+		// Keep the media of inaccessible episodes out of core's feeds.
+		add_filter( 'rss_enclosure', array( $this, 'remove_inaccessible_episode_enclosure' ) );
+		add_filter( 'atom_enclosure', array( $this, 'remove_inaccessible_episode_enclosure' ) );
+	}
+
+	/**
+	 * Removes the enclosure from core feed items of episodes the visitor cannot access.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @param string $enclosure Enclosure tag.
+	 *
+	 * @return string
+	 */
+	public function remove_inaccessible_episode_enclosure( $enclosure ) {
+		$post = get_post();
+
+		if ( ! $post instanceof \WP_Post || ! in_array( $post->post_type, ssp_post_types(), true ) ) {
+			return $enclosure;
+		}
+
+		return ssp_can_access_episode( $post ) ? $enclosure : '';
 	}
 
 	/**
@@ -264,11 +297,12 @@ class Feed_Controller {
 
 		$podcast_value = $this->feed_handler->get_podcast_value( $series_id );
 
-		$guid = $this->feed_handler->get_guid( $series_slug );
+		$guid = $this->feed_handler->ensure_stored_guid( $series_slug, (int) $series_id );
 
 		$pub_date_type = $this->feed_handler->get_pub_date_type( $series_id );
 
-		$stylesheet_url = $this->feed_handler->get_stylesheet_url();
+		// Keep older theme feed templates from encountering an undefined variable.
+		$stylesheet_url = '';
 
 		$qry = $this->feed_handler->get_feed_query( $series_slug, $exclude_series, $pub_date_type );
 
@@ -339,6 +373,11 @@ class Feed_Controller {
 		$ss_podcasting = ssp_frontend_controller();
 
 		$post_id = get_the_ID();
+
+		// Episodes of a private series stay out of every feed.
+		if ( ssp_is_private_series_episode( $post_id ) ) {
+			return '';
+		}
 
 		// Audio file
 		$audio_file = $ss_podcasting->get_enclosure( $post_id );
@@ -433,6 +472,8 @@ class Feed_Controller {
 			),
 			$post_id
 		);
+
+		$this->episode_repository->maybe_store_episode_guid( $post_id );
 
 		return $this->renderer->fetch( $feed_item_path, $args );
 	}

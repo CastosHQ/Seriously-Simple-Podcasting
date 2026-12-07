@@ -107,8 +107,9 @@ class Podcast_Post_Types_Controller {
 		add_action( 'admin_init', array( $this, 'register_meta_boxes' ) );
 		add_action( 'save_post', array( $this, 'meta_box_save' ), 10, 2 );
 
-		// Clear the cache on post save.
+		// Clear the episode IDs cache when an episode changes or is deleted.
 		add_action( 'save_post', array( $this, 'invalidate_cache' ), 10, 2 );
+		add_action( 'after_delete_post', array( $this, 'invalidate_cache' ), 10, 2 );
 
 		// Update podcast details to Castos when a post is updated or saved
 		add_action( 'save_post', array( $this, 'sync_episode' ), 20, 2 );
@@ -402,6 +403,7 @@ class Podcast_Post_Types_Controller {
 						'transcript_file',
 						'ssp_guid',
 						'ssp_original_guid',
+						'ssp_episode_guid',
 					);
 
 					foreach ( $exclusions as $exclusion ) {
@@ -532,7 +534,7 @@ class Podcast_Post_Types_Controller {
 		if ( $enclosure ) {
 			$this->handle_enclosure_update( $post, $enclosure );
 
-			// Generate UUID-based GUID for new episodes (backward compatibility)
+			// Preserve the published GUID or generate one for a new episode.
 			$this->handle_guid( $post_id );
 		}
 
@@ -647,30 +649,14 @@ class Podcast_Post_Types_Controller {
 	}
 
 	/**
-	 * Handle GUID generation for new episodes if one doesn't exist
+	 * Stores the published GUID or generates one for a new episode.
 	 *
 	 * @param int $post_id Post ID.
 	 *
 	 * @return void
 	 */
 	public function handle_guid( $post_id ) {
-		// Check if GUID already exists (backward compatibility)
-		$existing_guid = get_post_meta( $post_id, 'ssp_guid', true );
-		if ( $existing_guid ) {
-			return;
-		}
-
-		$episode = get_post( $post_id );
-		if ( ! $episode ) {
-			return;
-		}
-
-		$guid = ssp_generate_episode_guid( $episode );
-
-		if ( $guid ) {
-			// Save the GUID
-			update_post_meta( $post_id, 'ssp_guid', $guid );
-		}
+		$this->episode_repository->ensure_episode_guid( $post_id );
 	}
 
 	/**
@@ -1117,17 +1103,15 @@ class Podcast_Post_Types_Controller {
 	}
 
 	/**
-	 * Clear the cache on post save.
+	 * Clears the cached episode IDs when an episode is saved or deleted.
 	 *
-	 * @param int    $id POST ID
-	 * @param object $post WordPress Post Object
+	 * @param int           $id   Post ID.
+	 * @param \WP_Post|null $post Post object. Required after deletion, when the ID no longer resolves.
 	 *
 	 * @return void
 	 */
-	public function invalidate_cache( $id, $post ) {
-
-		if ( in_array( $post->post_type, ssp_post_types( true ) ) ) {
-			wp_cache_delete( 'episodes', 'ssp' );
+	public function invalidate_cache( $id, $post = null ) {
+		if ( in_array( get_post_type( $post ?? $id ), ssp_post_types( true ), true ) ) {
 			wp_cache_delete( 'episode_ids', 'ssp' );
 		}
 	}

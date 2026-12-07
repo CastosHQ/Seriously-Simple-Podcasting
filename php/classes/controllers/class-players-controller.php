@@ -10,6 +10,7 @@ namespace SeriouslySimplePodcasting\Controllers;
 use SeriouslySimplePodcasting\Handlers\Options_Handler;
 use SeriouslySimplePodcasting\Renderers\Renderer;
 use SeriouslySimplePodcasting\Repositories\Episode_Repository;
+use SeriouslySimplePodcasting\ShortCodes\Podcast_Playlist;
 use SeriouslySimplePodcasting\Traits\Useful_Variables;
 
 // Exit if accessed directly.
@@ -131,6 +132,8 @@ class Players_Controller {
 			wp_send_json_error( array( 'message' => 'Security check failed' ) );
 		}
 
+		$atts = Podcast_Playlist::get_query_atts( $atts );
+
 		// Get episodes with validated parameters
 		$episodes = $this->episode_repository->get_episodes( array_merge( $atts, compact( 'page' ) ) );
 		if ( ! is_array( $episodes ) ) {
@@ -175,11 +178,7 @@ class Players_Controller {
 			// Filter to allowed keys and escape output
 			$filtered_data = array_intersect_key( $player_data, array_flip( $allowed_keys ) );
 
-			// Inaccessible episodes stay listed, without their media and body text.
-			if ( ! ssp_can_access_episode( $episode ) ) {
-				$filtered_data['audio_file'] = '';
-				$filtered_data['excerpt']    = '';
-			}
+			$filtered_data = $this->strip_inaccessible_playlist_item( $filtered_data, $episode );
 
 			// Escape all string values
 			foreach ( $filtered_data as $key => $value ) {
@@ -199,6 +198,24 @@ class Players_Controller {
 		return $items;
 	}
 
+
+	/**
+	 * Removes media and excerpt data when an episode is inaccessible.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @param array    $data    Player data.
+	 * @param \WP_Post $episode Episode to check.
+	 * @return array
+	 */
+	protected function strip_inaccessible_playlist_item( $data, $episode ) {
+		if ( ! ssp_can_access_episode( $episode ) ) {
+			$data['audio_file'] = '';
+			$data['excerpt']    = '';
+		}
+
+		return $data;
+	}
 
 	/**
 	 * Renders the HTML5 player, based on the attributes sent to the method
@@ -364,18 +381,18 @@ class Players_Controller {
 		$this->enqueue_player_assets();
 
 		$template_data = $this->episode_repository->get_player_data( $episodes[0]->ID, get_post() );
+		$template_data = $this->strip_inaccessible_playlist_item( $template_data, $episodes[0] );
 
-		global $wp;
-		$template_data['current_url'] = home_url( $wp->request );
-		$template_data['player_id']   = $player_id;
-		$template_data['class']       = $atts['class'];
+		$template_data['player_id'] = $player_id;
+		$template_data['class']     = $atts['class'];
 
 		if ( in_array( $atts['style'], array( 'light', 'dark' ) ) ) {
 			$template_data['player_mode'] = $atts['style'];
 		}
 
 		foreach ( $episodes as $episode ) {
-			$template_data['playlist'][] = $this->episode_repository->get_player_data( $episode->ID );
+			$item                        = $this->episode_repository->get_player_data( $episode->ID );
+			$template_data['playlist'][] = $this->strip_inaccessible_playlist_item( $item, $episode );
 		}
 
 		return $this->renderer->fetch( 'players/castos-player', $template_data );
@@ -521,7 +538,7 @@ class Players_Controller {
 			$type = 'audio';
 		}
 
-		// Switch to podcast player URL
+		// Switch to podcast player URL.
 		$src_file = str_replace( 'podcast-download', 'podcast-player', $src_file );
 
 		// Set up parameters for media player
@@ -530,12 +547,11 @@ class Players_Controller {
 			'preload' => 'none',
 		);
 
-		/**
-		 * If the media file is of type video
-		 *
-		 * @todo is this necessary in the case of the HTML5 player?
-		 */
 		if ( 'video' === $type ) {
+			if ( ! ssp_can_access_episode( $episode_id ) ) {
+				return '';
+			}
+
 			// Use featured image as video poster
 			if ( $episode_id && has_post_thumbnail( $episode_id ) ) {
 				$poster = wp_get_attachment_url( get_post_thumbnail_id( $episode_id ) );
@@ -573,9 +589,7 @@ class Players_Controller {
 		 */
 		$episode = get_post( $id );
 
-		$src_file = ssp_episode_passthrough_required( $id ) ?
-			$this->episode_repository->get_passthrough_url( $id ) :
-			$this->episode_repository->get_enclosure( $id );
+		$src_file = $this->episode_repository->get_player_url( $id );
 
 		$params = array(
 			'src'     => $src_file,

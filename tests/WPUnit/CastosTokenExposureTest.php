@@ -4,6 +4,7 @@ namespace Tests\WPUnit;
 
 use SeriouslySimplePodcasting\Handlers\Castos_Handler;
 use SeriouslySimplePodcasting\Helpers\Log_Helper;
+use SeriouslySimplePodcasting\Repositories\Sync_Refusal_Repository;
 
 /**
  * Verifies that Castos credentials stay within the configured origin and editor capability boundary.
@@ -59,7 +60,9 @@ class CastosTokenExposureTest extends \Codeception\TestCase\WPTestCase {
 		$this->castos_handler = new Castos_Handler(
 			ssp_get_service( 'feed_handler' ),
 			new Log_Helper(),
-			ssp_get_service( 'admin_notices_handler' )
+			ssp_get_service( 'admin_notices_handler' ),
+			new Sync_Refusal_Repository(),
+			ssp_get_service( 'episode_repository' )
 		);
 	}
 

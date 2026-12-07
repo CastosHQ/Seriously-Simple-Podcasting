@@ -50,7 +50,7 @@ $trial_url = 'https://app.castos.com/register?utm_source=ssp&utm_medium=onboardi
 				<a target="_blank" rel="noopener" href="<?php echo $trial_url; ?>">
 					<?php _e( 'Start Free Trial on Castos', 'seriously-simple-podcasting' ) ?>
 					<svg width="25" height="24" viewBox="0 0 25 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-						<path d="M21.5 12H3.5M14.5 5L21.5 12L14.5 5ZM21.5 12L14.5 19L21.5 12Z" stroke="#F3C2C2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+						<path d="M21.5 12H3.5M14.5 5L21.5 12L14.5 5ZM21.5 12L14.5 19L21.5 12Z" stroke="#EFE9FE" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
 					</svg>
 				</a>
 			</div>
@@ -82,13 +82,13 @@ $trial_url = 'https://app.castos.com/register?utm_source=ssp&utm_medium=onboardi
 					</a>
 				</div>
 			</div>
-			<form class="ssp-onboarding__settings-body" action="<?php echo $step_urls[ $step_number + 1 ] ?>" method="post">
+			<form class="ssp-onboarding__settings-body" action="<?php echo esc_url( $step_urls[ $step_number + 1 ] ); ?>" method="post">
 				<div class="ssp-onboarding__settings-item">
 					<h2><?php _e( 'Castos API Token', 'seriously-simple-podcasting' ); ?></h2>
 					<label for="podmotor_account_api_token" class="description">
 						<?php _e( 'Available from your Castos account dashboard.', 'seriously-simple-podcasting' ); ?>
 					</label>
-					<input id="podmotor_account_api_token" type="text" class="js-onboarding-castos-connect-field" name="podmotor_account_api_token" value="<?php echo $podmotor_account_api_token ?>" <?php disabled( !! $podmotor_account_api_token ) ?>>
+					<input id="podmotor_account_api_token" type="text" class="js-onboarding-castos-connect-field" name="podmotor_account_api_token" value="<?php echo esc_attr( $podmotor_account_api_token ); ?>" <?php disabled( (bool) $podmotor_account_api_token ); ?>>
 				</div>
 
 				<div class="ssp-onboarding__submit">
@@ -105,7 +105,7 @@ $trial_url = 'https://app.castos.com/register?utm_source=ssp&utm_medium=onboardi
 		</div>
 	</div>
 	<div class="ssp-onboarding-step-4__skip-step">
-		<a href="<?php echo $step_urls[ 5 ] ?>"><?php _e( 'Skip Step', 'seriously-simple-podcasting' ); ?></a>
+		<a href="<?php echo esc_url( $step_urls[5] ); ?>"><?php esc_html_e( 'Skip Step', 'seriously-simple-podcasting' ); ?></a>
 	</div>
 	<?php include __DIR__ . '/steps-footer.php'; ?>
 </div>

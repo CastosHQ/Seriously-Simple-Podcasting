@@ -167,6 +167,42 @@ trait Elementor_Widget_Helper {
 	}
 
 	/**
+	 * Prepare data for the Recent Episodes template.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @param array $settings Widget settings.
+	 * @param array $episodes Episodes to render.
+	 *
+	 * @return array
+	 */
+	protected function prepare_recent_episodes_template_data( $settings, $episodes ) {
+		$allowed_keys = array(
+			'columns',
+			'date_format',
+			'date_source',
+			'episode_image_source',
+			'episodes',
+			'read_more_text',
+			'show_date',
+			'show_episode_excerpt',
+			'show_episode_image',
+			'show_episode_title',
+			'show_read_more',
+		);
+
+		$filter_data             = $settings;
+		$filter_data['episodes'] = $episodes;
+		// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Keep the existing public hook name.
+		$filtered_data = apply_filters( 'recent_episodes_template_data', $filter_data );
+
+		$template_data  = array_intersect_key( $filtered_data, array_flip( $allowed_keys ) );
+		$template_data += array_diff_key( $filtered_data, $filter_data );
+
+		return $template_data;
+	}
+
+	/**
 	 * @return Renderer
 	 */
 	protected function renderer() {

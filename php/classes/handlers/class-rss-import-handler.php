@@ -29,11 +29,53 @@ class RSS_Import_Handler {
 	const RSS_IMPORT_DATA_KEY = 'ssp_rss_import_data';
 
 	/**
+	 * Form value used to create a new podcast.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @var string
+	 */
+	const CREATE_NEW_SERIES = 'ssp_create_new';
+
+	/**
+	 * URL path segments that are not suitable podcast names.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @var string[]
+	 */
+	const GENERIC_URL_SEGMENTS = array( 'rss', 'feed', 'feeds', 'podcast', 'feed.xml', 'rss.xml', 'index.xml', 'atom.xml' );
+
+	/**
+	 * Number of names to try before adding a random suffix.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @var int
+	 */
+	const MAX_NAME_ATTEMPTS = 50;
+
+	/**
 	 * Number of items to process per request.
 	 *
 	 * @var int
 	 */
 	const ITEMS_PER_REQUEST = 3;
+
+	/**
+	 * Running-import lock: option storing the last request timestamp.
+	 * An option, not a transient, so a cache flush cannot lift it.
+	 *
+	 * @var string
+	 */
+	const IMPORTING_LOCK = 'ssp_rss_import_running';
+
+	/**
+	 * Lock lifetime after the last request; longer means the import was abandoned.
+	 *
+	 * @var int
+	 */
+	const IMPORTING_TTL = 10 * MINUTE_IN_SECONDS;
 
 	/**
 	 * RSS feed URL to import from.
@@ -50,9 +92,9 @@ class RSS_Import_Handler {
 	private $post_type;
 
 	/**
-	 * Series term ID to import episodes to.
+	 * Target podcast ID, or CREATE_NEW_SERIES before a new podcast is created.
 	 *
-	 * @var int
+	 * @var int|string
 	 */
 	private $series;
 
@@ -78,6 +120,16 @@ class RSS_Import_Handler {
 	private $episodes_added = 0;
 
 	/**
+	 * How many feed items have been walked, successful or not.
+	 *
+	 * Separate from $episodes_added so an item that cannot be inserted still
+	 * advances the cursor; otherwise the chunk restarts on it forever.
+	 *
+	 * @var int
+	 */
+	private $import_offset = 0;
+
+	/**
 	 * Titles of successfully imported episodes.
 	 *
 	 * @var string[]
@@ -91,23 +143,32 @@ class RSS_Import_Handler {
 	 */
 	private $logger;
 
+	/**
+	 * Castos handler, used to push the imported podcast on completion.
+	 *
+	 * @var Castos_Handler
+	 */
+	private $castos_handler;
+
 
 	/**
 	 * RSS_Import_Handler constructor.
 	 *
-	 * @param array $ssp_external_rss {
+	 * @param array          $ssp_external_rss {
 	 *     RSS import configuration.
 	 *
 	 *     @type string $import_rss_feed  RSS feed URL to import from.
 	 *     @type string $import_post_type Post type to import episodes to.
-	 *     @type int    $import_series    Series term ID to import episodes to.
+	 *     @type int|string $import_series Target podcast ID, or CREATE_NEW_SERIES.
 	 * }
+	 * @param Castos_Handler $castos_handler Castos handler.
 	 */
-	public function __construct( $ssp_external_rss ) {
-		$this->rss_feed  = $ssp_external_rss['import_rss_feed'];
-		$this->post_type = $ssp_external_rss['import_post_type'];
-		$this->series    = $ssp_external_rss['import_series'];
-		$this->logger    = new Log_Helper();
+	public function __construct( $ssp_external_rss, $castos_handler ) {
+		$this->rss_feed       = $ssp_external_rss['import_rss_feed'];
+		$this->post_type      = $ssp_external_rss['import_post_type'];
+		$this->series         = $ssp_external_rss['import_series'];
+		$this->castos_handler = $castos_handler;
+		$this->logger         = new Log_Helper();
 	}
 
 	/**
@@ -132,6 +193,7 @@ class RSS_Import_Handler {
 	public static function reset_import_data() {
 		delete_option( 'ssp_external_rss' );
 		delete_option( self::RSS_IMPORT_DATA_KEY );
+		self::stop_importing();
 	}
 
 	/**
@@ -152,6 +214,44 @@ class RSS_Import_Handler {
 	}
 
 	/**
+	 * Whether an RSS import is actively running — an import request ran within
+	 * the last IMPORTING_TTL seconds and the import has not completed or been
+	 * reset since. Self-expiring, so an abandoned import cannot keep
+	 * suppressing Castos series pushes indefinitely.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @return bool
+	 */
+	public static function is_importing() {
+		$locked_at = (int) get_option( self::IMPORTING_LOCK, 0 );
+
+		return $locked_at && ( time() - $locked_at ) < self::IMPORTING_TTL;
+	}
+
+	/**
+	 * Marks an import as running (or refreshes the lock on each chunk).
+	 *
+	 * @since 3.18.0
+	 *
+	 * @return void
+	 */
+	public static function start_importing() {
+		update_option( self::IMPORTING_LOCK, time(), false );
+	}
+
+	/**
+	 * Releases the running-import lock.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @return void
+	 */
+	public static function stop_importing() {
+		delete_option( self::IMPORTING_LOCK );
+	}
+
+	/**
 	 * Load the import data
 	 *
 	 * @return bool
@@ -166,6 +266,9 @@ class RSS_Import_Handler {
 		$this->episodes_count    = $this->get_import_data( 'episodes_count' );
 		$this->episodes_added    = $this->get_import_data( 'episodes_added' );
 		$this->episodes_imported = $this->get_import_data( 'episodes_imported' );
+
+		// Imports started before the cursor existed resume from what they imported.
+		$this->import_offset = (int) $this->get_import_data( 'import_offset', $this->episodes_added );
 
 		return true;
 	}
@@ -214,15 +317,19 @@ class RSS_Import_Handler {
 		try {
 			set_time_limit( 0 );
 
+			self::start_importing();
+
 			$is_initial = ! $this->load_import_data();
 
 			if ( $is_initial ) {
 				$this->load_rss_feed();
 				$this->check_lock_status();
+				$this->check_duplicate_guid();
+				$this->maybe_create_series();
 				$this->update_podcast_data();
 			}
 
-			$start_from = $this->episodes_added;
+			$start_from = $this->import_offset;
 
 			for ( $i = $start_from, $count = 0; $i < $this->episodes_count; $i++, $count++ ) {
 				if ( $count >= self::ITEMS_PER_REQUEST ) {
@@ -230,7 +337,13 @@ class RSS_Import_Handler {
 				}
 				$item = $this->feed_object->channel->item[ $i ];
 				$this->create_episode( $item );
+
+				$this->import_offset = $i + 1;
+				$this->update_import_data( 'import_offset', $this->import_offset );
 			}
+
+			$this->push_podcast_to_castos();
+			self::stop_importing();
 
 			$msg = '<h3>' . __( 'RSS Feed successfully imported.', 'seriously-simple-podcasting' ) . '</h3>';
 
@@ -248,11 +361,172 @@ class RSS_Import_Handler {
 		} catch ( \Exception $e ) {
 			$this->logger->log( __METHOD__ . ' Error: ' . $e->getMessage() );
 
+			// Release the lock so a failed import doesn't keep suppressing series
+			// pushes for the rest of its TTL. Import data is left intact so the
+			// user can retry from where it stopped.
+			self::stop_importing();
+
 			return array(
 				'status'  => 'error',
 				'message' => $e->getMessage(),
 			);
 		}
+	}
+
+	/**
+	 * Creates a podcast when the user selects "Create new podcast".
+	 *
+	 * Runs after the duplicate-GUID check so a failed import creates nothing.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @return void
+	 * @throws \Exception When the podcast could not be created.
+	 */
+	protected function maybe_create_series() {
+		if ( self::CREATE_NEW_SERIES !== $this->series ) {
+			return;
+		}
+
+		$series_id = self::insert_series( $this->get_new_series_name() );
+
+		if ( ! $series_id ) {
+			self::reset_import_data();
+
+			// phpcs:disable WordPress.Security.EscapeOutput.ExceptionNotEscaped -- shown via alert(), not rendered as HTML.
+			throw new \Exception(
+				__( 'Could not create a podcast for this feed. Please create one manually and run the import again.', 'seriously-simple-podcasting' )
+			);
+			// phpcs:enable
+		}
+
+		$this->series = $series_id;
+
+		// Store the new podcast ID so later import chunks reuse it.
+		$ssp_external_rss                  = get_option( 'ssp_external_rss', array() );
+		$ssp_external_rss['import_series'] = $series_id;
+		update_option( 'ssp_external_rss', $ssp_external_rss );
+
+		// The first imported podcast must be the default so it can sync to Castos.
+		if ( ! ssp_get_default_series_id() ) {
+			ssp_update_option( 'default_series', $series_id );
+		}
+	}
+
+	/**
+	 * Creates a podcast with an available name and slug.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @param string $name Podcast name taken from the feed.
+	 *
+	 * @return int|null Term ID, or null if every attempt was rejected.
+	 */
+	public static function insert_series( $name ) {
+		$taxonomy = ssp_series_taxonomy();
+		$name     = self::find_free_series_name( $name );
+		$slug     = wp_unique_term_slug( sanitize_title( $name ), (object) compact( 'taxonomy' ) );
+
+		$res = wp_insert_term( $name, $taxonomy, compact( 'slug' ) );
+
+		if ( is_wp_error( $res ) ) {
+			$logger = new Log_Helper();
+			$logger->log( __METHOD__ . ' Could not create podcast: ' . $res->get_error_message() );
+
+			return null;
+		}
+
+		return empty( $res['term_id'] ) ? null : (int) $res['term_id'];
+	}
+
+	/**
+	 * Returns an unused podcast name.
+	 *
+	 * Names are checked directly because hierarchical taxonomies allow duplicate
+	 * names when their slugs differ.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @param string $name Podcast name taken from the feed.
+	 *
+	 * @return string
+	 */
+	public static function find_free_series_name( $name ) {
+		$taxonomy = ssp_series_taxonomy();
+
+		for ( $attempt = 1; $attempt <= self::MAX_NAME_ATTEMPTS; $attempt++ ) {
+			$candidate = ( 1 === $attempt ) ? $name : sprintf( '%s (%d)', $name, $attempt );
+
+			if ( ! term_exists( $candidate, $taxonomy ) ) {
+				return $candidate;
+			}
+		}
+
+		return sprintf( '%s (%s)', $name, wp_generate_password( 6, false ) );
+	}
+
+	/**
+	 * Returns the feed title, or a name derived from the feed URL.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @return string
+	 */
+	protected function get_new_series_name() {
+		return self::podcast_name_from_feed( $this->feed_object, $this->rss_feed );
+	}
+
+	/**
+	 * Returns the feed title, or a name derived from the feed URL.
+	 *
+	 * Shared with the onboarding wizard, which names its target podcast from the
+	 * feed before the import handler runs.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @param \SimpleXMLElement|null $feed_object Parsed feed.
+	 * @param string                 $feed_url    Feed URL the podcast was imported from.
+	 *
+	 * @return string
+	 */
+	public static function podcast_name_from_feed( $feed_object, $feed_url ) {
+		$title = isset( $feed_object->channel->title )
+			? trim( (string) $feed_object->channel->title )
+			: '';
+
+		if ( '' !== $title ) {
+			return $title;
+		}
+
+		return self::podcast_name_from_url( $feed_url );
+	}
+
+	/**
+	 * Returns a name from the URL path, host, or a generic fallback.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @param string $feed_url Feed URL.
+	 *
+	 * @return string
+	 */
+	public static function podcast_name_from_url( $feed_url ) {
+		$parts    = wp_parse_url( $feed_url );
+		$segments = array_filter( explode( '/', isset( $parts['path'] ) ? $parts['path'] : '' ) );
+
+		foreach ( array_reverse( $segments ) as $segment ) {
+			if ( in_array( strtolower( $segment ), self::GENERIC_URL_SEGMENTS, true ) ) {
+				continue;
+			}
+
+			return ucwords( str_replace( array( '-', '_' ), ' ', $segment ) );
+		}
+
+		if ( ! empty( $parts['host'] ) ) {
+			return $parts['host'];
+		}
+
+		return __( 'Imported Podcast', 'seriously-simple-podcasting' );
 	}
 
 	/**
@@ -339,6 +613,28 @@ class RSS_Import_Handler {
 	}
 
 	/**
+	 * Pushes the imported podcast to Castos once the feed's data and GUID are saved.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @return void
+	 */
+	protected function push_podcast_to_castos() {
+		if ( ! $this->series || ! ssp_is_connected_to_castos() ) {
+			return;
+		}
+
+		if ( ! ssp_get_default_series_id() ) {
+			return;
+		}
+
+		$series_data              = $this->castos_handler->generate_series_data_for_castos( $this->series );
+		$series_data['series_id'] = $this->series;
+
+		$this->castos_handler->update_podcast_data( $series_data );
+	}
+
+	/**
 	 * Get the podcast guid
 	 *
 	 * @return string|null
@@ -387,6 +683,42 @@ class RSS_Import_Handler {
 	}
 
 	/**
+	 * Refuses the import when another podcast on this site already owns the feed's GUID.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @return void
+	 * @throws \Exception Names the podcast that owns the GUID.
+	 */
+	protected function check_duplicate_guid() {
+		$guid = $this->get_podcast_guid();
+
+		if ( ! $guid ) {
+			return;
+		}
+
+		foreach ( ssp_get_podcasts() as $podcast ) {
+			if ( (int) $podcast->term_id === (int) $this->series ) {
+				continue;
+			}
+
+			if ( ssp_get_podcast_guid( $podcast->term_id ) === $guid ) {
+				self::reset_import_data();
+
+				// phpcs:disable WordPress.Security.EscapeOutput.ExceptionNotEscaped -- shown via alert(), not rendered as HTML.
+				throw new \Exception(
+					sprintf(
+						// translators: %s is the podcast name.
+						__( 'This feed has already been imported into the podcast "%s". Importing it again would connect both podcasts to the same Castos show, so the import was cancelled.', 'seriously-simple-podcasting' ),
+						$podcast->name
+					)
+				);
+				// phpcs:enable
+			}
+		}
+	}
+
+	/**
 	 * @param \SimpleXMLElement $item
 	 *
 	 * @return void
@@ -395,13 +727,14 @@ class RSS_Import_Handler {
 
 		$post_data = $this->get_post_data( $item );
 
-		// Add the post
-		$post_id = wp_insert_post( $post_data );
+		// Add the post. Ask for a WP_Error: the default return of 0 is falsy but
+		// passes an is_wp_error() guard, which would carry post ID 0 downstream.
+		$post_id = wp_insert_post( $post_data, true );
 
 		/**
 		 * If an error occurring adding a post, continue the loop
 		 */
-		if ( is_wp_error( $post_id ) ) {
+		if ( is_wp_error( $post_id ) || ! $post_id ) {
 			$this->logger->log( __METHOD__ . ' Could not create episode!', compact( 'post_data' ) );
 
 			return;
@@ -410,9 +743,11 @@ class RSS_Import_Handler {
 		$this->save_enclosure( $post_id, $this->get_enclosure_url( $item ) );
 		$this->save_episode_image( $post_id, $this->get_image_url( $item ) );
 
-		// Save original GUID if it exists
+		// Keep the imported item's GUID as both its original and published GUID.
 		if ( ! empty( $post_data['original_guid'] ) ) {
-			update_post_meta( $post_id, 'ssp_original_guid', $post_data['original_guid'] );
+			$guid = wp_slash( $post_data['original_guid'] );
+			update_post_meta( $post_id, 'ssp_original_guid', $guid );
+			update_post_meta( $post_id, 'ssp_episode_guid', $guid );
 		}
 
 		// Set the series, if it is available
@@ -553,10 +888,6 @@ class RSS_Import_Handler {
 	 * @return void
 	 */
 	protected function save_enclosure( $post_id, $url ) {
-		// strips out any possible weirdness in the file url
-		$url = preg_replace( '/(?s:.*)(https?:\/\/(?:[\w\-\.]+[^#?\s]+)(?:\.mp3))(?s:.*)/', '$1', $url );
-
-		// Set the audio_file
 		add_post_meta( $post_id, 'audio_file', $url );
 	}
 

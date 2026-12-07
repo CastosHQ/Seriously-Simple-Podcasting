@@ -17,14 +17,22 @@ class EpisodeAccessTest extends \Codeception\TestCase\WPTestCase {
 
 	const AUDIO = 'https://example.com/episode.mp3';
 
+	const VIDEO = 'https://example.com/episode.mp4';
+
 	/** @var int */
 	private $series_id;
+
+	/** @var int */
+	private $default_series_id;
 
 	/** @var array */
 	private $server_backup;
 
 	/** @var mixed */
 	private $default_series_backup;
+
+	/** @var mixed */
+	private $default_podcast_private_backup;
 
 	/** @var int */
 	private $public_id;
@@ -34,8 +42,9 @@ class EpisodeAccessTest extends \Codeception\TestCase\WPTestCase {
 
 	protected function setUp(): void {
 		parent::setUp();
-		$this->server_backup         = $_SERVER;
-		$this->default_series_backup = get_option( Settings_Controller::SETTINGS_BASE . 'default_series' );
+		$this->server_backup                  = $_SERVER;
+		$this->default_series_backup          = get_option( Settings_Controller::SETTINGS_BASE . 'default_series' );
+		$this->default_podcast_private_backup = get_option( Settings_Controller::SETTINGS_BASE . 'is_podcast_private', false );
 		update_option( 'ss_podcasting_podmotor_account_api_token', self::TOKEN );
 
 		// The test teardown unregisters custom post types and taxonomies after each test.
@@ -46,8 +55,15 @@ class EpisodeAccessTest extends \Codeception\TestCase\WPTestCase {
 		add_filter( 'wp_die_ajax_handler', array( $this, 'get_wp_die_handler' ) );
 		add_filter( 'wp_die_json_handler', array( $this, 'get_wp_die_handler' ) );
 
-		$this->series_id    = self::factory()->term->create( array( 'taxonomy' => ssp_series_taxonomy() ) );
-		$this->public_id    = $this->create_episode( array( 'post_title' => 'Public episode' ) );
+		$this->default_series_id = self::factory()->term->create( array( 'taxonomy' => ssp_series_taxonomy() ) );
+		$this->series_id         = self::factory()->term->create(
+			array(
+				'taxonomy' => ssp_series_taxonomy(),
+				'name'     => 'Z private',
+			)
+		);
+		update_option( Settings_Controller::SETTINGS_BASE . 'default_series', $this->default_series_id );
+		$this->public_id = $this->create_episode( array( 'post_title' => 'Public episode' ) );
 		$this->protected_id = $this->create_episode(
 			array(
 				'post_title'    => 'Protected episode',
@@ -59,9 +75,15 @@ class EpisodeAccessTest extends \Codeception\TestCase\WPTestCase {
 	protected function tearDown(): void {
 		// go_to() rewrites the request URI, which later feed tests read for the self link.
 		$_SERVER = $this->server_backup;
-		unset( $_COOKIE[ 'wp-postpass_' . COOKIEHASH ], $_GET['ssp_podcast_id'] );
+		unset( $_COOKIE[ 'wp-postpass_' . COOKIEHASH ] );
 		delete_option( 'ss_podcasting_podmotor_account_api_token' );
+		delete_option( Settings_Controller::SETTINGS_BASE . 'is_podcast_private_' . $this->default_series_id );
 		delete_option( Settings_Controller::SETTINGS_BASE . 'is_podcast_private_' . $this->series_id );
+		if ( false === $this->default_podcast_private_backup ) {
+			delete_option( Settings_Controller::SETTINGS_BASE . 'is_podcast_private' );
+		} else {
+			update_option( Settings_Controller::SETTINGS_BASE . 'is_podcast_private', $this->default_podcast_private_backup );
+		}
 		update_option( Settings_Controller::SETTINGS_BASE . 'default_series', $this->default_series_backup );
 		remove_all_filters( 'ssp_feed_include_password_protected' );
 		remove_all_filters( 'ssp_can_access_episode' );
@@ -74,6 +96,154 @@ class EpisodeAccessTest extends \Codeception\TestCase\WPTestCase {
 
 	public function test_anonymous_visitor_can_access_published_episode() {
 		$this->assertTrue( ssp_can_access_episode( $this->public_id ) );
+	}
+
+	public function test_anonymous_visitor_cannot_access_private_default_podcast_episode() {
+		$episode_id = $this->create_private_default_episode();
+
+		$this->assertFalse( ssp_can_access_episode( $episode_id ) );
+	}
+
+	public function test_stale_plain_private_option_does_not_hide_default_series_episode() {
+		delete_option( Settings_Controller::SETTINGS_BASE . 'is_podcast_private_' . $this->default_series_id );
+		update_option( Settings_Controller::SETTINGS_BASE . 'is_podcast_private', 'yes' );
+		$episode_id = $this->create_episode(
+			array( 'post_title' => 'Default series with stale private option' ),
+			array( $this->default_series_id )
+		);
+		wp_set_current_user( 0 );
+
+		$this->assertTrue( ssp_can_access_episode( $episode_id ) );
+	}
+
+	public function test_anonymous_visitor_cannot_access_legacy_seriesless_private_episode() {
+		$episode_id = $this->create_legacy_private_seriesless_episode();
+
+		$this->assertFalse( ssp_can_access_episode( $episode_id ) );
+	}
+
+	public function test_anonymous_visitor_cannot_access_episode_when_any_series_is_private() {
+		$public_series_id = self::factory()->term->create(
+			array(
+				'taxonomy' => ssp_series_taxonomy(),
+				'name'     => 'A public',
+			)
+		);
+		$episode_id       = $this->create_episode(
+			array( 'post_title' => 'Private series episode' ),
+			array( $this->series_id, $public_series_id )
+		);
+		$this->set_private_podcast( $this->series_id );
+
+		$this->assertFalse( ssp_can_access_episode( $episode_id ) );
+	}
+
+	public function test_anonymous_visitor_cannot_access_private_series_when_terms_filter_returns_term_id() {
+		$episode_id   = $this->create_episode( array( 'post_title' => 'Filtered private series episode' ) );
+		$series_id    = $this->series_id;
+		$terms_filter = function () use ( $series_id ) {
+			return array( $series_id );
+		};
+
+		$this->set_private_podcast( $series_id );
+		wp_set_current_user( 0 );
+		add_filter( 'wp_get_object_terms', $terms_filter );
+
+		try {
+			$this->assertFalse( ssp_can_access_episode( $episode_id ) );
+		} finally {
+			remove_filter( 'wp_get_object_terms', $terms_filter );
+		}
+	}
+
+	public function test_membership_integration_override_keeps_private_series_episode_accessible() {
+		$episode_id  = $this->create_private_series_episode();
+		$option_name = Settings_Controller::SETTINGS_BASE . 'is_podcast_private_' . $this->series_id;
+		$filter      = function ( $value, $data ) use ( $option_name ) {
+			if ( $option_name === $data['option'] ) {
+				return 'no';
+			}
+
+			return $value;
+		};
+
+		$this->assertSame( 'yes', get_option( $option_name ) );
+		add_filter( 'ssp_get_setting', $filter, 10, 2 );
+
+		try {
+			$this->assertTrue( ssp_can_access_episode( $episode_id ) );
+		} finally {
+			remove_filter( 'ssp_get_setting', $filter, 10 );
+		}
+	}
+
+	public function test_anonymous_visitor_can_access_public_series_when_terms_filter_returns_term_id_without_warning() {
+		$episode_id     = $this->create_episode( array( 'post_title' => 'Filtered public series episode' ) );
+		$series_id      = $this->series_id;
+		$terms_filter   = function () use ( $series_id ) {
+			return array( $series_id );
+		};
+		$warnings       = array();
+		$warning_handler = function ( $errno, $message ) use ( &$warnings ) {
+			if ( E_WARNING === $errno || E_USER_WARNING === $errno ) {
+				$warnings[] = $message;
+
+				return true;
+			}
+
+			return false;
+		};
+
+		update_option( Settings_Controller::SETTINGS_BASE . 'is_podcast_private_' . $series_id, 'no' );
+		wp_set_current_user( 0 );
+		add_filter( 'wp_get_object_terms', $terms_filter );
+		set_error_handler( $warning_handler );
+
+		try {
+			$access = ssp_can_access_episode( $episode_id );
+		} finally {
+			restore_error_handler();
+			remove_filter( 'wp_get_object_terms', $terms_filter );
+		}
+
+		$this->assertTrue( $access );
+		$this->assertSame( array(), $warnings );
+	}
+
+	public function test_editor_can_access_private_default_and_series_episodes() {
+		$episode_ids = array(
+			$this->create_private_default_episode(),
+			$this->create_private_series_episode(),
+		);
+
+		wp_set_current_user( self::factory()->user->create( array( 'role' => 'editor' ) ) );
+
+		foreach ( $episode_ids as $episode_id ) {
+			$this->assertTrue( ssp_can_access_episode( $episode_id ) );
+		}
+	}
+
+	public function test_castos_request_can_access_private_default_and_series_episodes() {
+		$episode_ids = array(
+			$this->create_private_default_episode(),
+			$this->create_private_series_episode(),
+		);
+		$request = $this->castos_request( '/ssp/v1/episodes' );
+
+		foreach ( $episode_ids as $episode_id ) {
+			$this->assertTrue( ssp_can_access_episode( $episode_id, $request ) );
+		}
+	}
+
+	public function test_public_default_podcast_episode_remains_accessible_to_anonymous_visitor() {
+		update_option( Settings_Controller::SETTINGS_BASE . 'is_podcast_private_' . $this->default_series_id, 'no' );
+		$episode_id = $this->create_episode( array( 'post_title' => 'Public default episode' ), array( $this->default_series_id ) );
+
+		$this->assertTrue( ssp_can_access_episode( $episode_id ) );
+		$this->assertTrue( $this->check_file_access( $episode_id ) );
+
+		$items = $this->rest_items( new \WP_REST_Request( 'GET', '/ssp/v1/episodes' ) );
+		$this->assert_rest_item_is_visible( $items[ $episode_id ] );
 	}
 
 	public function test_anonymous_visitor_cannot_access_password_protected_episode() {
@@ -143,6 +313,23 @@ class EpisodeAccessTest extends \Codeception\TestCase\WPTestCase {
 		$this->assertFalse( ssp_can_access_episode( $this->public_id ) );
 	}
 
+	public function test_private_podcast_refusal_happens_before_access_filter() {
+		$episode_id  = $this->create_private_series_episode();
+		$filter_used = false;
+
+		add_filter(
+			'ssp_can_access_episode',
+			function ( $access ) use ( &$filter_used ) {
+				$filter_used = true;
+
+				return $access;
+			}
+		);
+
+		$this->assertFalse( ssp_can_access_episode( $episode_id ) );
+		$this->assertFalse( $filter_used, 'Private podcast access must be refused before the access filter runs.' );
+	}
+
 	/* Download route */
 
 	public function test_download_route_refuses_password_protected_episode() {
@@ -154,6 +341,22 @@ class EpisodeAccessTest extends \Codeception\TestCase\WPTestCase {
 
 	public function test_download_route_serves_published_episode() {
 		$this->assertTrue( $this->check_file_access( $this->public_id ) );
+	}
+
+	public function test_download_route_refuses_private_series_episode() {
+		$episode_id = $this->create_private_series_episode();
+
+		$this->expectException( \WPDieException::class );
+		$this->expectExceptionCode( 403 );
+
+		$this->check_file_access( $episode_id );
+	}
+
+	public function test_editor_can_download_private_series_episode() {
+		$episode_id = $this->create_private_series_episode();
+		wp_set_current_user( self::factory()->user->create( array( 'role' => 'editor' ) ) );
+
+		$this->assertTrue( $this->check_file_access( $episode_id ) );
 	}
 
 	public function test_download_route_serves_password_protected_episode_after_password_entry() {
@@ -228,6 +431,53 @@ class EpisodeAccessTest extends \Codeception\TestCase\WPTestCase {
 		$this->check_file_access( $draft_id );
 	}
 
+	/* Media player */
+
+	public function test_media_player_hides_private_video_episode_from_anonymous_visitor() {
+		wp_set_current_user( 0 );
+		$episode_id = $this->create_video_episode();
+		$this->set_private_podcast( $this->series_id );
+
+		$player = $this->load_video_player( $episode_id );
+
+		$this->assertSame( '', $player );
+		$this->assertStringNotContainsString( '<video', $player );
+		$this->assertStringNotContainsString( self::VIDEO, $player );
+	}
+
+	public function test_media_player_hides_password_protected_video_episode_from_anonymous_visitor() {
+		wp_set_current_user( 0 );
+		$episode_id = $this->create_video_episode( array( 'post_password' => self::PASSWORD ) );
+
+		$player = $this->load_video_player( $episode_id );
+
+		$this->assertSame( '', $player );
+		$this->assertStringNotContainsString( '<video', $player );
+		$this->assertStringNotContainsString( self::VIDEO, $player );
+	}
+
+	public function test_editor_can_load_private_video_player() {
+		$episode_id = $this->create_video_episode();
+		$this->set_private_podcast( $this->series_id );
+		wp_set_current_user( self::factory()->user->create( array( 'role' => 'editor' ) ) );
+
+		$player = $this->load_video_player( $episode_id );
+
+		$this->assertStringContainsString( '<video', $player );
+		$this->assertStringContainsString( self::VIDEO, $player );
+	}
+
+	public function test_public_video_episode_keeps_its_video_player() {
+		update_option( Settings_Controller::SETTINGS_BASE . 'is_podcast_private_' . $this->series_id, 'no' );
+		wp_set_current_user( 0 );
+		$episode_id = $this->create_video_episode();
+
+		$player = $this->load_video_player( $episode_id );
+
+		$this->assertStringContainsString( '<video', $player );
+		$this->assertStringContainsString( self::VIDEO, $player );
+	}
+
 	/* REST */
 
 	public function test_rest_listing_hides_media_of_password_protected_episode_from_anonymous_visitor() {
@@ -254,6 +504,28 @@ class EpisodeAccessTest extends \Codeception\TestCase\WPTestCase {
 		$this->assertNotEmpty( $protected['download_link'] );
 		$this->assertNotEmpty( $protected['player_link'] );
 		$this->assertSame( self::AUDIO, $protected['meta']['audio_file'] );
+	}
+
+	public function test_rest_listing_hides_private_series_links_and_meta_for_anonymous_visitor() {
+		$episode_id = $this->create_private_series_episode();
+		$items      = $this->rest_items( new \WP_REST_Request( 'GET', '/ssp/v1/episodes' ) );
+
+		$this->assert_rest_item_is_hidden( $items[ $episode_id ] );
+	}
+
+	public function test_rest_listing_keeps_private_series_media_for_editor() {
+		$episode_id = $this->create_private_series_episode();
+		wp_set_current_user( self::factory()->user->create( array( 'role' => 'editor' ) ) );
+		$items = $this->rest_items( new \WP_REST_Request( 'GET', '/ssp/v1/episodes' ) );
+
+		$this->assert_rest_item_is_visible( $items[ $episode_id ] );
+	}
+
+	public function test_rest_listing_keeps_private_series_media_for_castos() {
+		$episode_id = $this->create_private_series_episode();
+		$items      = $this->rest_items( $this->castos_request( '/ssp/v1/episodes' ) );
+
+		$this->assert_rest_item_is_visible( $items[ $episode_id ] );
 	}
 
 	public function test_rest_listing_keeps_meta_of_private_podcast_for_castos_authenticated_request() {
@@ -286,27 +558,87 @@ class EpisodeAccessTest extends \Codeception\TestCase\WPTestCase {
 	}
 
 	public function test_audio_player_endpoint_refuses_password_protected_episode() {
-		$_GET['ssp_podcast_id'] = (string) $this->protected_id;
-
-		$response = rest_do_request( new \WP_REST_Request( 'GET', '/ssp/v1/audio_player' ) );
+		$response = rest_do_request( $this->audio_player_request( (string) $this->protected_id ) );
 
 		$this->assertSame( 401, $response->get_status() );
 	}
 
 	public function test_audio_player_endpoint_serves_password_protected_episode_to_castos() {
-		$_GET['ssp_podcast_id'] = (string) $this->protected_id;
-
-		$response = rest_do_request( $this->castos_request( '/ssp/v1/audio_player' ) );
+		$response = rest_do_request( $this->castos_request( '/ssp/v1/audio_player', array( 'ssp_podcast_id' => (string) $this->protected_id ) ) );
 
 		$this->assertSame( 200, $response->get_status() );
 	}
 
 	public function test_audio_player_endpoint_serves_published_episode() {
-		$_GET['ssp_podcast_id'] = (string) $this->public_id;
-
-		$response = rest_do_request( new \WP_REST_Request( 'GET', '/ssp/v1/audio_player' ) );
+		$response = rest_do_request( $this->audio_player_request( (string) $this->public_id ) );
 
 		$this->assertSame( 200, $response->get_status() );
+	}
+
+	/**
+	 * @dataProvider invalid_podcast_id_provider
+	 */
+	public function test_audio_player_endpoint_rejects_invalid_podcast_id( $podcast_id ) {
+		$response = rest_do_request( $this->audio_player_request( $podcast_id ) );
+
+		$this->assertSame( 400, $response->get_status() );
+		$this->assertSame( 'rest_invalid_episode_id', $response->as_error()->get_error_code() );
+	}
+
+	public function test_audio_player_endpoint_returns_integer_id_for_string_podcast_id() {
+		$response = rest_do_request( $this->audio_player_request( (string) $this->public_id ) );
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertSame( $this->public_id, $response->get_data()['id'] );
+	}
+
+	public function test_audio_player_endpoint_uses_episode_id_from_query_string() {
+		$request = $this->audio_player_request( (string) $this->public_id );
+		$request->set_header( 'Content-Type', 'application/json' );
+		$request->set_body( wp_json_encode( array( 'ssp_podcast_id' => (string) $this->protected_id ) ) );
+
+		$response = rest_do_request( $request );
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertSame( $this->public_id, $response->get_data()['id'] );
+	}
+
+	public function invalid_podcast_id_provider() {
+		return array(
+			'zero'             => array( '0' ),
+			'negative'         => array( '-5' ),
+			'trailing letters' => array( '12abc' ),
+			'missing'          => array( null ),
+			'empty string'     => array( '' ),
+			'array'            => array( array( '1' ) ),
+		);
+	}
+
+	public function test_private_default_and_series_episodes_show_private_content_message() {
+		$episode_ids = array(
+			$this->create_private_default_episode(),
+			$this->create_private_series_episode(),
+		);
+		$message = __( 'This content is Private. To access this podcast, contact the site owner.', 'seriously-simple-podcasting' );
+
+		$post_was_set = array_key_exists( 'post', $GLOBALS );
+		$original_post = $post_was_set ? $GLOBALS['post'] : null;
+
+		try {
+			foreach ( $episode_ids as $episode_id ) {
+				$GLOBALS['post'] = get_post( $episode_id );
+				$this->assertSame( $message, ssp_frontend_controller()->show_private_content_message( 'Episode content' ) );
+			}
+			update_option( Settings_Controller::SETTINGS_BASE . 'is_podcast_private_' . $this->series_id, 'no' );
+			$GLOBALS['post'] = get_post( $this->public_id );
+			$this->assertSame( 'Episode content', ssp_frontend_controller()->show_private_content_message( 'Episode content' ) );
+		} finally {
+			if ( $post_was_set ) {
+				$GLOBALS['post'] = $original_post;
+			} else {
+				unset( $GLOBALS['post'] );
+			}
+		}
 	}
 
 	/* Playlist AJAX */
@@ -319,6 +651,16 @@ class EpisodeAccessTest extends \Codeception\TestCase\WPTestCase {
 		$this->assertSame( '', $items[1]['audio_file'] );
 		$this->assertSame( '', $items[1]['excerpt'] );
 		$this->assertSame( 'Protected episode', $items[1]['title'] );
+	}
+
+	public function test_playlist_items_keep_media_and_excerpt_after_password_entry() {
+		$this->enter_password( self::PASSWORD );
+
+		$items = $this->playlist_items( array( get_post( $this->protected_id ), get_post( $this->public_id ) ) );
+
+		$this->assertCount( 2, $items );
+		$this->assertSame( self::AUDIO, $items[0]['audio_file'] );
+		$this->assertStringContainsString( 'Episode excerpt', $items[0]['excerpt'] );
 	}
 
 	/* Feeds */
@@ -351,7 +693,19 @@ class EpisodeAccessTest extends \Codeception\TestCase\WPTestCase {
 
 	/* Helpers */
 
-	private function create_episode( $args = array() ) {
+	private function create_video_episode( $args = array(), $series_ids = null ) {
+		$episode_id = $this->create_episode( $args, $series_ids );
+		update_post_meta( $episode_id, 'episode_type', 'video' );
+		update_post_meta( $episode_id, 'audio_file', self::VIDEO );
+
+		return $episode_id;
+	}
+
+	private function load_video_player( $episode_id ) {
+		return ssp_app()->players_controller->load_media_player( self::VIDEO, $episode_id, 'standard' );
+	}
+
+	private function create_episode( $args = array(), $series_ids = null ) {
 		$episode_id = self::factory()->post->create(
 			array_merge(
 				array(
@@ -363,9 +717,61 @@ class EpisodeAccessTest extends \Codeception\TestCase\WPTestCase {
 			)
 		);
 		update_post_meta( $episode_id, 'audio_file', self::AUDIO );
-		wp_set_object_terms( $episode_id, array( $this->series_id ), ssp_series_taxonomy() );
+
+		if ( null === $series_ids ) {
+			$series_ids = array( $this->series_id );
+		}
+		if ( ! empty( $series_ids ) ) {
+			wp_set_object_terms( $episode_id, $series_ids, ssp_series_taxonomy() );
+		}
 
 		return $episode_id;
+	}
+
+	private function create_private_default_episode() {
+		$episode_id = $this->create_episode( array( 'post_title' => 'Private default episode' ), array( $this->default_series_id ) );
+		$this->set_private_podcast( $this->default_series_id );
+
+		return $episode_id;
+	}
+
+	private function create_legacy_private_seriesless_episode() {
+		$episode_id = $this->create_episode( array( 'post_title' => 'Legacy private episode' ), array() );
+		wp_set_object_terms( $episode_id, array(), ssp_series_taxonomy() );
+		$this->set_private_podcast();
+
+		return $episode_id;
+	}
+
+	private function create_private_series_episode() {
+		$episode_id = $this->create_episode( array( 'post_title' => 'Private series episode' ) );
+		$this->set_private_podcast( $this->series_id );
+
+		return $episode_id;
+	}
+
+	private function set_private_podcast( $series_id = 0 ) {
+		$option = Settings_Controller::SETTINGS_BASE . 'is_podcast_private';
+		if ( $series_id ) {
+			$option .= '_' . $series_id;
+		}
+
+		update_option( $option, 'yes' );
+	}
+
+	private function assert_rest_item_is_hidden( $item ) {
+		$this->assertEmpty( $item['download_link'] );
+		$this->assertEmpty( $item['player_link'] );
+		$this->assertEmpty( $item['audio_player'] );
+		$this->assertArrayNotHasKey( 'meta', $item );
+		$this->assertNotEmpty( $item['link'] );
+	}
+
+	private function assert_rest_item_is_visible( $item ) {
+		$this->assertNotEmpty( $item['download_link'] );
+		$this->assertNotEmpty( $item['player_link'] );
+		$this->assertNotEmpty( $item['audio_player'] );
+		$this->assertSame( self::AUDIO, $item['meta']['audio_file'] );
 	}
 
 	/** Restores password-protected episodes to one series feed only. */
@@ -437,15 +843,29 @@ class EpisodeAccessTest extends \Codeception\TestCase\WPTestCase {
 		return $property->getValue( ssp_app() );
 	}
 
+	/** Builds an audio player request for the given podcast ID (no ID param when null). */
+	private function audio_player_request( $podcast_id ) {
+		$request = new \WP_REST_Request( 'GET', '/ssp/v1/audio_player' );
+
+		if ( null !== $podcast_id ) {
+			$request->set_query_params( array( 'ssp_podcast_id' => $podcast_id ) );
+		}
+
+		return $request;
+	}
+
 	/** Builds a GET request with a valid Castos action-bound signature (see EpisodesRestControllerCastosAuthTest). */
-	private function castos_request( $route ) {
+	private function castos_request( $route, $query = array() ) {
 		$timestamp = time();
 		$nonce     = bin2hex( random_bytes( 32 ) );
 		$home_path = rtrim( (string) wp_parse_url( home_url(), PHP_URL_PATH ), '/' );
 		$path      = $home_path . '/' . trim( rest_get_url_prefix(), '/' ) . $route;
-		$message   = implode( "\n", array( 'GET', $path, '', json_encode( array() ), $timestamp, $nonce ) );
+		ksort( $query );
+		$canonical = empty( $query ) ? '' : http_build_query( $query, '', '&', PHP_QUERY_RFC3986 );
+		$message   = implode( "\n", array( 'GET', $path, $canonical, json_encode( array() ), $timestamp, $nonce ) );
 
 		$request = new \WP_REST_Request( 'GET', $route );
+		$request->set_query_params( $query );
 		$request->set_header( 'Content-Type', 'application/json' );
 		$request->set_body( json_encode( array() ) );
 		$request->set_header( 'X-Castos-Signature', hash_hmac( 'sha256', $message, self::TOKEN ) );

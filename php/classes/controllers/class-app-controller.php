@@ -27,14 +27,11 @@ use SeriouslySimplePodcasting\Helpers\Log_Helper;
 use SeriouslySimplePodcasting\Integrations\Blocks\Castos_Blocks;
 use SeriouslySimplePodcasting\Presenters\Episode_List_Presenter;
 use SeriouslySimplePodcasting\Integrations\Elementor\Elementor_Widgets;
-use SeriouslySimplePodcasting\Integrations\LifterLMS\LifterLMS_Integrator;
-use SeriouslySimplePodcasting\Integrations\Memberpress\Memberpress_Integrator;
-use SeriouslySimplePodcasting\Integrations\Paid_Memberships_Pro\Paid_Memberships_Pro_Integrator;
-use SeriouslySimplePodcasting\Integrations\Woocommerce\WC_Memberships_Integrator;
 use SeriouslySimplePodcasting\Interfaces\Service;
 use SeriouslySimplePodcasting\Renderers\Renderer;
 use SeriouslySimplePodcasting\Renderers\Settings_Renderer;
 use SeriouslySimplePodcasting\Repositories\Episode_Repository;
+use SeriouslySimplePodcasting\Repositories\Sync_Refusal_Repository;
 use SeriouslySimplePodcasting\Rest\Rest_Api_Controller;
 use SeriouslySimplePodcasting\Traits\Useful_Variables;
 
@@ -358,13 +355,12 @@ class App_Controller {
 
 		$this->admin_notices_handler = new Admin_Notifications_Handler( $this->archive_page_handler, $this->renderer );
 
-		$this->castos_handler = new Castos_Handler( $this->feed_handler, $this->logger, $this->admin_notices_handler );
+		$sync_refusal_repository = new Sync_Refusal_Repository();
+		$this->castos_handler    = new Castos_Handler( $this->feed_handler, $this->logger, $this->admin_notices_handler, $sync_refusal_repository, $this->episode_repository );
 
 		$this->onboarding_controller = new Onboarding_Controller( $this->renderer, $this->settings_handler );
 
 		$this->widgets_controller = new Widgets_Controller( $this->file, $this->version );
-
-		$this->ajax_handler = new Ajax_Handler( $this->castos_handler, $this->admin_notices_handler );
 
 		$this->podping_handler = new Podping_Handler( $this->logger );
 
@@ -372,9 +368,9 @@ class App_Controller {
 
 		$this->series_handler = new Series_Handler( $this->admin_notices_handler, $this->roles_handler, $this->castos_handler, $this->settings_handler, $this->episode_repository );
 
-		$this->upgrade_handler = new Upgrade_Handler( $this->episode_repository, $this->castos_handler, $this->series_handler );
+		$this->upgrade_handler = new Upgrade_Handler( $this->episode_repository, $this->castos_handler, $this->series_handler, $this->admin_notices_handler );
 
-		$this->feed_controller = new Feed_Controller( $this->feed_handler, $this->renderer );
+		$this->feed_controller = new Feed_Controller( $this->feed_handler, $this->renderer, $this->episode_repository );
 
 		$this->cron_controller = new Cron_Controller( $this->castos_handler, $this->episode_repository, $this->upgrade_handler );
 
@@ -391,9 +387,17 @@ class App_Controller {
 				$this->renderer,
 				$this->series_handler,
 				$this->castos_handler,
-				$this->episode_repository
+				$this->episode_repository,
+				$sync_refusal_repository
 			);
-			$ssp_options  = new Options_Controller( $this->file, SSP_VERSION );
+			$this->ajax_handler = new Ajax_Handler(
+				$this->castos_handler,
+				$this->admin_notices_handler,
+				$this->settings_controller,
+				$sync_refusal_repository,
+				$this->feed_handler
+			);
+			$ssp_options = new Options_Controller( $this->file, SSP_VERSION );
 		}
 
 		$this->admin_controller              = new Admin_Controller( $this->renderer, $this->castos_handler );
@@ -409,7 +413,7 @@ class App_Controller {
 			$this->series_handler
 		);
 
-		$this->series_controller = new Series_Controller( $this->series_handler, $this->castos_handler, $this->settings_handler, $this->admin_notices_handler );
+		$this->series_controller = new Series_Controller( $this->series_handler, $this->castos_handler, $this->settings_handler, $this->admin_notices_handler, $sync_refusal_repository, $this->feed_handler );
 
 		$this->review_controller = new Review_Controller( $this->admin_notices_handler, $this->renderer );
 
@@ -441,7 +445,7 @@ class App_Controller {
 			new Elementor_Widgets();
 		}
 
-		// Yoast Schema integration.
+		// Yoast SEO integration.
 		new Schema_Controller( $this->episode_repository );
 
 		// Membership integrations.
@@ -518,7 +522,7 @@ class App_Controller {
 			// Dismiss the categories update screen
 			add_action( 'admin_init', array( $this, 'dismiss_categories_update' ) );
 
-			// Dismiss the categories update screen
+			// Dismiss the Elementor templates notice.
 			add_action( 'admin_init', array( $this, 'disable_elementor_template_notice' ) );
 
 			// process the import form submission
@@ -794,17 +798,21 @@ class App_Controller {
 	 */
 	public function maybe_run_plugin_updates() {
 
-		$previous_version = get_option( 'ssp_version', '1.0' );
+		$previous_version = get_option( 'ssp_version' );
 
 		if ( $previous_version != SSP_VERSION ) {
 			// always just check if the directory is ok
 			ssp_get_upload_directory( false );
 
-			update_option( 'ssp_version', SSP_VERSION );
-			$this->upgrade_handler->run_upgrades( $previous_version );
-
-			// Flush permalinks
-			$this->activate();
+			if ( false === $previous_version ) {
+				add_option( 'ss_podcasting_subscribe_options', array( 'apple_podcasts', 'spotify' ) );
+				$this->activate();
+				update_option( 'ssp_version', SSP_VERSION );
+			} else {
+				update_option( 'ssp_version', SSP_VERSION );
+				$this->upgrade_handler->run_upgrades( $previous_version );
+				$this->activate();
+			}
 		}
 	}
 
@@ -839,21 +847,6 @@ class App_Controller {
 		}
 
 		return $footer_text;
-	}
-
-	/**
-	 * Clear the cache on post save.
-	 *
-	 * @param int    $id POST ID
-	 * @param object $post WordPress Post Object
-	 *
-	 * @return void
-	 */
-	public function invalidate_cache( $id, $post ) {
-		if ( in_array( $post->post_type, ssp_post_types( true ) ) ) {
-			wp_cache_delete( 'episodes', 'ssp' );
-			wp_cache_delete( 'episode_ids', 'ssp' );
-		}
 	}
 
 	/**
@@ -995,11 +988,18 @@ class App_Controller {
 	 * Dismiss Elementor templates message when user clicks 'Dismiss' link
 	 */
 	public function disable_elementor_template_notice() {
-		// Check if the ssp_disable_elementor_template_notice variable exists
-		$ssp_disable_elementor_template_notice = ( isset( $_GET['ssp_disable_elementor_template_notice'] ) ? sanitize_text_field( $_GET['ssp_disable_elementor_template_notice'] ) : '' );
-		if ( empty( $ssp_disable_elementor_template_notice ) ) {
+		// Only dismiss for a valid link and a user who can manage the plugin settings.
+		$ssp_disable_elementor_template_notice = ( isset( $_GET['ssp_disable_elementor_template_notice'] ) ? sanitize_text_field( wp_unslash( $_GET['ssp_disable_elementor_template_notice'] ) ) : '' );
+		$nonce                                 = ( isset( $_GET['nonce'] ) ? sanitize_text_field( wp_unslash( $_GET['nonce'] ) ) : '' );
+
+		if (
+			empty( $ssp_disable_elementor_template_notice ) ||
+			! wp_verify_nonce( $nonce, 'ssp_disable_elementor_template_notice' ) ||
+			! current_user_can( 'manage_podcast' )
+		) {
 			return;
 		}
+
 		update_option( 'ss_podcasting_elementor_templates_disabled', 'true' );
 	}
 }

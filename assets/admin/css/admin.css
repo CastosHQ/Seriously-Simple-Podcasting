@@ -1167,7 +1167,7 @@ body.ssp-admin .select2-container--default .select2-selection--multiple .select2
   height: 4px;
   background: #D1D5DB;
   bottom: 0;
-  left: 40px;
+  left: 30px;
   right: 0;
 }
 .ssp-onboarding__step a, .ssp-onboarding__step span {
@@ -1200,7 +1200,7 @@ body.ssp-admin .select2-container--default .select2-selection--multiple .select2
   width: initial;
 }
 .ssp-onboarding-step-2 .ssp-onboarding__steps::after {
-  right: 510px;
+  right: 533px;
 }
 .ssp-onboarding-step-2 .ssp-onboarding__settings input.button {
   margin: 20px 0 50px;
@@ -1213,10 +1213,10 @@ body.ssp-admin .select2-container--default .select2-selection--multiple .select2
   margin-bottom: 7px;
 }
 .ssp-onboarding-step-3 .ssp-onboarding__steps::after {
-  right: 350px;
+  right: 368px;
 }
 .ssp-onboarding-step-4 .ssp-onboarding__steps::after {
-  right: 180px;
+  right: 196px;
 }
 .ssp-onboarding-step-4 .ssp-onboarding__settings-body {
   padding: 24px 24px 36px;
@@ -1470,7 +1470,7 @@ body.ssp-admin .select2-container--default .select2-selection--multiple .select2
   border-radius: 6px;
 }
 .ssp-onboarding-step-5 .ssp-onboarding__steps::after {
-  right: 40px;
+  right: 43px;
 }
 .ssp-onboarding-step-5 .ssp-onboarding__settings-body {
   border-bottom: 2px solid #F3F4F6;

@@ -4,7 +4,7 @@ Tags: podcast, audio, itunes, podcasting, playlist
 Requires at least: 5.3
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 3.18.0-alpha.11
+Stable tag: 3.18.0
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
 
@@ -165,69 +165,32 @@ You can find complete user and developer documentation (along with the FAQs) on 
 
 == Changelog ==
 
-= 3.18.0-alpha.11 =
-2026-12-02
-[UPDATE] Yoast SEO descriptions, llms.txt and schema no longer show the excerpt or show notes of private podcast episodes
-
-= 3.18.0-alpha.10 =
-2026-12-01
-[UPDATE] Episodes of a private podcast no longer appear in other podcast feeds, and their excerpts are hidden from visitors
-[FIX] Sharing an episode to X (Twitter) or Facebook from the player now shows the episode title correctly, with a link to the episode
-[FIX] Castos now receives the real show notes for episodes of private podcasts
-[FIX] Security improvements
-
-= 3.18.0-alpha.9 =
-2026-11-23
-[FIX] Fixed the compact playlist not playing on some sites - use the direct file URL unless stats or ads need it
-
-= 3.18.0-alpha.8 =
-2026-11-19
-[FIX] Fixed the block editor crashing when opening the podcast sidebar on custom post types registered after Seriously Simple Podcasting; their posts can be assigned to a podcast again
-
-= 3.18.0-alpha.7 =
-2026-11-18
-[UPDATE] The Castos Hosting Discount form in the settings sidebar now signs you up through Castos
-
-= 3.18.0-alpha.6 =
-2026-11-17
-[UPDATE] Playlists now show at most 100 episodes per page. Use the ssp_podcast_playlist_max_limit filter to change the limit.
-[FIX] Security improvements
-
-= 3.18.0-alpha.5 =
-2026-11-04
-[NEW] Added AntennaPod as a distribution option.
-[UPDATE] Removed the RSS feed stylesheet and its ssp_enable_rss_stylesheet and ssp_rss_stylesheet filters because browsers are dropping XSLT support.
-[UPDATE] New sites start with Apple Podcasts and Spotify as distribution options.
-[UPDATE] Episodes now send their GUID to Castos every time they sync, so Castos can publish the same GUID as your feed.
-[FIX] Network-activated subsites now receive a podcast archive page on fresh installs.
-[FIX] Connecting to Castos now takes effect immediately: podcasts sync on fresh installs and the Hosting tab shows current sync statuses.
-
-= 3.18.0-alpha.4 =
-2026-10-13
-[FIX] Fixed the Single Episode widget showing an outdated episode and the plain player with object caching
-
-= 3.18.0-alpha.3 =
-2026-10-08
-[FIX] Podcasts now get their GUID when they are created, not when their feed is first viewed
-[FIX] Fixed podcasts on sites using plain permalinks being given the same GUID
-
-= 3.18.0-alpha.2 =
-2026-09-29
-[UPDATE] Imported and new episodes now store their published GUID in the same field. Imported originals remain on record.
-[NEW] When podcast details differ during sync, show which fields would change before connecting to Castos
-[NEW] Let users generate a new GUID when a podcast's GUID is not based on its current feed URL
-[UPDATE] Hosting sync lists feed titles instead of podcast names
-[UPDATE] Hosting sync statuses refresh automatically while syncing
-[UPDATE] Disconnecting in WordPress now immediately sends Castos a disconnect request
-[FIX] RSS import now preserves backslashes in episode GUIDs
-
-= 3.18.0-alpha =
-2026-09-03
-[NEW] Added an onboarding option to import an existing podcast
-[NEW] Added an option to create a new podcast directly from an RSS import
-[UPDATE] Improved Castos sync support for podcasts imported from Castos
-[UPDATE] Imported episode media URLs now retain tracking prefixes and required query strings
+= 3.18.0 =
+2026-12-07
+[NEW] The onboarding wizard can now import an existing podcast from its RSS feed
+[NEW] RSS import can now create a new podcast on the fly
+[NEW] Podcasts imported from Castos can now sync with Castos, with a confirmation step if details differ
+[NEW] Added an option to regenerate an outdated podcast GUID
+[NEW] Added AntennaPod as a distribution option. New sites start with Apple Podcasts and Spotify
+[UPDATE] Removed the RSS feed stylesheet, as browsers are dropping XSLT support
+[UPDATE] Video players now use the passthrough URL only when Stats or ads need it
+[UPDATE] Castos now matches podcasts and episodes by GUID during initial sync, and new episodes keep the GUID from your WordPress feed
+[UPDATE] The Hosting tab now lists podcasts by feed title and updates sync statuses without reloading the page
+[UPDATE] Disconnecting in WordPress now immediately notifies Castos
+[UPDATE] RSS import now prevents importing the same podcast twice
 [UPDATE] Updated the onboarding wizard to use Castos brand colors
+[FIX] Episodes of a private podcast no longer appear in other podcast feeds
+[FIX] Fixed the compact playlist not playing when the server blocks the passthrough URL
+[FIX] After connecting to Castos, podcasts now sync right away and the Hosting tab shows current statuses
+[FIX] Castos now receives the real show notes for episodes of private podcasts
+[FIX] Podcasts now get a unique GUID as soon as they are created, including on sites with plain permalinks
+[FIX] Imported episodes now keep their full media URL, including tracking prefixes and query strings
+[FIX] Sharing an episode to X (Twitter) or Facebook now shares its title and link
+[FIX] Fixed the block editor crashing on custom post types registered after Seriously Simple Podcasting loads
+[FIX] Fixed the Single Episode widget showing an outdated episode with persistent object caching
+[FIX] Minor onboarding wizard UI fixes
+[FIX] Network-activated multisite sites now get the podcast archive page
+[FIX] Security improvements
 
 = 3.17.1 =
 2026-10-19

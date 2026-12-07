@@ -210,8 +210,7 @@ class Series_Controller {
 		$term_id                         = (int) $term->term_id;
 		$guid                            = ssp_get_podcast_guid( $term_id );
 		$derived_guid                    = $this->get_derived_series_guid( $term_id );
-		$is_series_connected_to_castos = ssp_is_connected_to_castos()
-			&& null !== $this->castos_handler->get_podcast_by_series( $term_id );
+		$is_series_connected_to_castos = $this->castos_handler->is_series_connected( $term_id );
 		$show_generate_guid             = ! $is_series_connected_to_castos && $guid !== $derived_guid;
 		$modal_id                       = 'ssp-generate-series-guid-' . $term_id;
 		$series_id                      = $term_id;

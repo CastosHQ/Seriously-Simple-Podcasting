@@ -175,9 +175,7 @@ class Ajax_Handler {
 				throw new \Exception( __( 'The podcast could not be found.', 'seriously-simple-podcasting' ) );
 			}
 
-			$is_podcast_connected_to_castos = ssp_is_connected_to_castos()
-				&& null !== $this->castos_handler->get_podcast_by_series( $series_id );
-			if ( $is_podcast_connected_to_castos ) {
+			if ( $this->castos_handler->is_series_connected( $series_id ) ) {
 				throw new \Exception( __( 'This podcast is connected to Castos. The GUID can\'t be changed while connected.', 'seriously-simple-podcasting' ) );
 			}
 

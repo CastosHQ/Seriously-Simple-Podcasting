@@ -897,4 +897,37 @@ class CastosHandlerTest extends \Codeception\TestCase\WPTestCase {
 			'200 without the list'   => array( 200, wp_json_encode( array( 'data' => array() ) ) ),
 		);
 	}
+
+	/**
+	 * A failed podcast-list lookup counts as connected, so an outage can't
+	 * unlock changes to a podcast linked to Castos.
+	 *
+	 * @dataProvider series_connection_cases
+	 */
+	public function testIsSeriesConnected( $has_token, $podcasts_response, $expected ) {
+		if ( ! $has_token ) {
+			delete_option( 'ss_podcasting_podmotor_account_api_token' );
+		}
+
+		$handler = $this->getMockBuilder( Castos_Handler::class )
+			->disableOriginalConstructor()
+			->onlyMethods( array( 'get_podcasts' ) )
+			->getMock();
+		$handler->method( 'get_podcasts' )->willReturn( $podcasts_response );
+
+		$this->assertSame( $expected, $handler->is_series_connected( 7 ) );
+	}
+
+	public function series_connection_cases() {
+		$linked   = array( 'data' => array( 'podcast_list' => array( array( 'id' => 42, 'series_id' => 7 ) ) ) );
+		$unlinked = array( 'data' => array( 'podcast_list' => array( array( 'id' => 43, 'series_id' => 8 ) ) ) );
+		$failed   = array( 'status' => 'error', 'message' => 'Unauthenticated.' );
+
+		return array(
+			'not connected to Castos'  => array( false, $failed, false ),
+			'linked podcast'           => array( true, $linked, true ),
+			'list without this series' => array( true, $unlinked, false ),
+			'podcast list unavailable' => array( true, $failed, true ),
+		);
+	}
 }

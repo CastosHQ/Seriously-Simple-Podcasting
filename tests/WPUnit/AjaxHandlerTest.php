@@ -379,7 +379,7 @@ class AjaxHandlerTest extends \Codeception\TestCase\WPTestCase {
 			->with( $term->slug )
 			->willReturn( $new_guid );
 		$castos_handler = $this->createMock( \SeriouslySimplePodcasting\Handlers\Castos_Handler::class );
-		$castos_handler->method( 'get_podcast_by_series' )->willReturn( null );
+		$castos_handler->method( 'is_series_connected' )->with( $series_id )->willReturn( false );
 		$admin_notices_handler = $this->createMock( \SeriouslySimplePodcasting\Handlers\Admin_Notifications_Handler::class );
 		$handler              = new Ajax_Handler(
 			$castos_handler,
@@ -400,6 +400,34 @@ class AjaxHandlerTest extends \Codeception\TestCase\WPTestCase {
 		$this->assertSame( $new_guid, $json_response['data']['guid'] );
 		$this->assertSame( $new_guid, ssp_get_podcast_guid( $series_id ) );
 		$this->assertNull( $refusal_repository->get( $series_id ) );
+	}
+
+	/**
+	 * A podcast that may be linked to Castos keeps its GUID.
+	 */
+	public function testGenerateSeriesGuidRejectsConnectedPodcast() {
+		$this->authorize_sync_request();
+		$series_id = $this->factory()->term->create( array( 'taxonomy' => ssp_series_taxonomy() ) );
+		ssp_update_option( 'data_guid', 'old-guid', $series_id );
+
+		$feed_handler = $this->createMock( Feed_Handler::class );
+		$feed_handler->expects( $this->never() )->method( 'get_derived_guid' );
+		$castos_handler = $this->createMock( \SeriouslySimplePodcasting\Handlers\Castos_Handler::class );
+		$castos_handler->method( 'is_series_connected' )->with( $series_id )->willReturn( true );
+		$handler = new Ajax_Handler(
+			$castos_handler,
+			$this->createMock( \SeriouslySimplePodcasting\Handlers\Admin_Notifications_Handler::class ),
+			$this->createMock( Settings_Controller::class ),
+			new Sync_Refusal_Repository(),
+			$feed_handler
+		);
+
+		$_REQUEST['nonce']  = wp_create_nonce( 'ssp_generate_series_guid' );
+		$_POST['series_id'] = $series_id;
+		$json_response      = $this->capture_json_response( array( $handler, 'generate_series_guid' ) );
+
+		$this->assertSame( 'error', $json_response['status'] );
+		$this->assertSame( 'old-guid', ssp_get_podcast_guid( $series_id ) );
 	}
 
 	/**

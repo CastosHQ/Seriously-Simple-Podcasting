@@ -996,6 +996,31 @@ class Castos_Handler implements Service {
 	}
 
 	/**
+	 * Checks whether a series may be linked to a Castos podcast.
+	 *
+	 * When the site is connected but the Castos podcast list can't be fetched,
+	 * the link is assumed, so an outage can't unlock changes to a linked podcast.
+	 *
+	 * @since 3.18.0
+	 *
+	 * @param int $series_id Series ID.
+	 *
+	 * @return bool
+	 */
+	public function is_series_connected( $series_id ) {
+		if ( ! ssp_is_connected_to_castos() ) {
+			return false;
+		}
+
+		$podcasts = $this->get_podcasts();
+		if ( ! isset( $podcasts['data']['podcast_list'] ) || ! is_array( $podcasts['data']['podcast_list'] ) ) {
+			return true;
+		}
+
+		return null !== $this->get_podcast_by_series( $series_id );
+	}
+
+	/**
 	 * @param int $series_id Series ID.
 	 *
 	 * @return API_Podcast|null

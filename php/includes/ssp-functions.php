@@ -1748,8 +1748,9 @@ if ( ! function_exists( 'ssp_get_podcasts' ) ) {
 		$args = apply_filters( 'ssp_get_podcasts_args', $args, $hide_empty, $additional_args );
 
 		$taxonomy = ssp_series_taxonomy();
-		// Create cache key based on taxonomy + filtered arguments.
-		$cache_key   = 'ssp_podcasts_' . $taxonomy . '_' . md5( serialize( $args ) );
+		// Key by taxonomy, filtered arguments and the terms' last change, so a created,
+		// edited or deleted podcast is never missing from or stale in the cached list.
+		$cache_key   = 'ssp_podcasts_' . $taxonomy . '_' . md5( serialize( $args ) ) . '_' . wp_cache_get_last_changed( 'terms' );
 		$cache_group = 'ssp';
 		$podcasts    = wp_cache_get( $cache_key, $cache_group );
 

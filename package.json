@@ -4,8 +4,7 @@
   "main": "build/index.js",
   "author": "CastosHQ",
   "devDependencies": {
-    "@wordpress/env": "^10.39.0",
-    "@wordpress/scripts": "^30.27.0",
+    "@wordpress/scripts": "^37.3.0",
     "classnames": "^2.5.1",
     "grunt": "^1.6.3",
     "grunt-contrib-cssmin": "^5.0.0",
@@ -14,7 +13,7 @@
     "grunt-sass": "^4.1.0",
     "interweave": "^13.1.1",
     "react": "^18.3.1",
-    "sass": "^1.102.0"
+    "sass": "^1.109.0"
   },
   "description": "[Seriously Simple Podcasting](https://castos.com/seriously-simple-podcasting/?utm_medium=sspodcasting&utm_source=wordpress&utm_campaign=wpplugin_08_2019) is an easy-to-use podcasting solution for WordPress that is as powerful as it is simple. It uses a native WordPress interface and has minimal settings so as not to distract you from what you really need to do - publish your content.",
   "directories": {
@@ -55,8 +54,5 @@
   "homepage": "https://github.com/CastosHQ/Seriously-Simple-Podcasting#readme",
   "dependencies": {
     "react-dom": "^18.3.1"
-  },
-  "overrides": {
-    "webpack-dev-server": "^5.2.2"
   }
 }

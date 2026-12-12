@@ -79,14 +79,13 @@ build:
     - mv composer.phar /usr/local/bin/composer
 
     # Install NPM and its dependencies
-    - curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
+    - curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
     - apt-get update -y
     - apt-get install -y nodejs
     - npm install --ignore-scripts
     - apt-get install zip unzip -yqq
 
     # Build the plugin
-    - export NODE_OPTIONS=--openssl-legacy-provider
     - npm run predeploy
 
     # Create the dist plugin folder for the deployment

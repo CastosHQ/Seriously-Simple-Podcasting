@@ -47,7 +47,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
 
       - name: Prepare testing environment
         run: |
@@ -70,7 +70,7 @@ jobs:
           mv ssp ./wp-content/plugins/seriously-simple-podcasting
           cd wp-content/plugins/seriously-simple-podcasting
           npm install -g grunt-cli
-          npm install
+          npm install --ignore-scripts
           grunt uglify && grunt cssmin && npm run build
 
       - name: Run Unit tests

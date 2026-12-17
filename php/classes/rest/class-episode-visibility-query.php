@@ -58,7 +58,8 @@ class Episode_Visibility_Query {
 	/**
 	 * Builds the visibility condition for the queried post types and statuses.
 	 *
-	 * In view context, public statuses are readable by everyone. In edit context, every status needs the same
+	 * Only post types exposed in the REST API are returned, as the per-item check requires. In view context,
+	 * public statuses of those types are readable by everyone. In edit context, every status needs the same
 	 * edit rights as the per-item edit check, so published episodes count only when the user may edit them.
 	 *
 	 * @since 3.18.1
@@ -69,12 +70,6 @@ class Episode_Visibility_Query {
 	 * @return string Empty when the current user may read every queried episode.
 	 */
 	private function get_where_clause( $query_args, $context ) {
-		$is_edit     = 'edit' === $context;
-		$post_status = isset( $query_args['post_status'] ) ? $query_args['post_status'] : 'any';
-		if ( ! $is_edit && array( 'publish' ) === array_values( (array) $post_status ) ) {
-			return '';
-		}
-
 		$post_types = (array) $query_args['post_type'];
 		if ( in_array( 'any', $post_types, true ) ) {
 			$post_types = array_merge(
@@ -83,14 +78,26 @@ class Episode_Visibility_Query {
 			);
 		}
 		$post_types = array_values( array_unique( $post_types ) );
+		$rest_types = array_values( array_filter( $post_types, array( $this, 'is_rest_post_type' ) ) );
+
+		$is_edit     = 'edit' === $context;
+		$post_status = isset( $query_args['post_status'] ) ? $query_args['post_status'] : 'any';
+		if (
+			! $is_edit
+			&& array( 'publish' ) === array_values( (array) $post_status )
+			&& count( $rest_types ) === count( $post_types )
+		) {
+			return '';
+		}
 
 		$restricted_statuses = get_post_stati( array( 'public' => false ), 'objects' );
 		$clauses             = array();
 		if ( $is_edit ) {
 			$restricted_statuses = array_merge( get_post_stati( array( 'public' => true ), 'objects' ), $restricted_statuses );
-		} else {
+		} elseif ( ! empty( $rest_types ) ) {
 			$public_statuses = array_unique( array_merge( array( 'publish' ), get_post_stati( array( 'public' => true ) ) ) );
-			$clauses[]       = $this->get_in_clause( 'post_status', $public_statuses );
+			$clauses[]       = '(' . $this->get_in_clause( 'post_status', $public_statuses ) . ' AND '
+				. $this->get_in_clause( 'post_type', $rest_types ) . ')';
 		}
 		$user_id           = get_current_user_id();
 		$full_access_types = array();
@@ -136,10 +143,11 @@ class Episode_Visibility_Query {
 	private function get_post_type_clause( $post_type, $restricted_statuses, $context, $user_id ) {
 		global $wpdb;
 
-		$post_type_object = get_post_type_object( $post_type );
-		if ( ! $post_type_object || empty( $post_type_object->show_in_rest ) ) {
+		if ( ! $this->is_rest_post_type( $post_type ) ) {
 			return '';
 		}
+
+		$post_type_object = get_post_type_object( $post_type );
 
 		if ( ! $post_type_object->map_meta_cap ) {
 			$capability = 'edit' === $context ? $post_type_object->cap->edit_post : $post_type_object->cap->read_post;
@@ -218,6 +226,21 @@ class Episode_Visibility_Query {
 		}
 
 		return $has_other_access ? 'all' : 'own';
+	}
+
+	/**
+	 * Reports whether a post type is registered and exposed in the REST API, as the per-item check requires.
+	 *
+	 * @since 3.18.1
+	 *
+	 * @param string $post_type Post type name.
+	 *
+	 * @return bool
+	 */
+	private function is_rest_post_type( $post_type ) {
+		$post_type_object = get_post_type_object( $post_type );
+
+		return $post_type_object && ! empty( $post_type_object->show_in_rest );
 	}
 
 	/**

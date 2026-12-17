@@ -1460,6 +1460,92 @@ class EpisodesRestControllerTest extends \Codeception\TestCase\WPTestCase {
 		$this->assertSame( 1, (int) $editor_response->get_headers()['X-WP-Total'] );
 	}
 
+	/** A non-REST episode type is excluded from an anonymous collection. */
+	public function testNonRestPostTypeIsExcludedFromAnonymousCollection() {
+		$original_user_id = get_current_user_id();
+		$post_type        = 'ssp_non_rest_test';
+		register_post_type(
+			$post_type,
+			array(
+				'public'       => true,
+				'show_in_rest' => false,
+			)
+		);
+
+		try {
+			update_option( 'ss_podcasting_use_post_types', array( $post_type ) );
+			$this->create_episode(
+				'publish',
+				0,
+				array(
+					'post_type'     => $post_type,
+					'post_date'     => '2022-01-01 00:00:00',
+					'post_date_gmt' => '2022-01-01 00:00:00',
+				)
+			);
+			$podcast_id = $this->create_episode(
+				'publish',
+				0,
+				array(
+					'post_date'     => '2021-01-01 00:00:00',
+					'post_date_gmt' => '2021-01-01 00:00:00',
+				)
+			);
+
+			wp_set_current_user( 0 );
+			$response = $this->with_fresh_rest_server(
+				function () {
+					return $this->rest_episode_request( array( 'per_page' => 1 ) );
+				}
+			);
+		} finally {
+			unregister_post_type( $post_type );
+			wp_set_current_user( $original_user_id );
+		}
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertSame( array( $podcast_id ), $this->response_ids( $response ) );
+		$this->assertSame( 1, (int) $response->get_headers()['X-WP-Total'] );
+		$this->assertSame( 1, (int) $response->get_headers()['X-WP-TotalPages'] );
+	}
+
+	/** A non-REST episode type is excluded from a status collection. */
+	public function testNonRestPostTypeIsExcludedFromStatusAnyCollection() {
+		$original_user_id = get_current_user_id();
+		$contributor_id   = self::factory()->user->create( array( 'role' => 'contributor' ) );
+		$contributor      = new \WP_User( $contributor_id );
+		$post_type        = 'ssp_non_rest_test';
+		$contributor->add_cap( 'edit_podcasts' );
+		register_post_type(
+			$post_type,
+			array(
+				'public'       => true,
+				'show_in_rest' => false,
+			)
+		);
+
+		try {
+			update_option( 'ss_podcasting_use_post_types', array( $post_type ) );
+			$this->create_episode( 'publish', 0, array( 'post_type' => $post_type ) );
+			$podcast_id = $this->create_episode( 'publish', 0 );
+
+			wp_set_current_user( $contributor_id );
+			$response = $this->with_fresh_rest_server(
+				function () {
+					return $this->rest_episode_request( array( 'status' => 'any', 'per_page' => 10 ) );
+				}
+			);
+		} finally {
+			unregister_post_type( $post_type );
+			$contributor->remove_cap( 'edit_podcasts' );
+			wp_set_current_user( $original_user_id );
+		}
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertSame( array( $podcast_id ), $this->response_ids( $response ) );
+		$this->assertSame( 1, (int) $response->get_headers()['X-WP-Total'] );
+	}
+
 	/** A visibility condition for the endpoint does not change a separate private-post query. */
 	public function testEndpointVisibilityConditionDoesNotAffectSeparateQueries() {
 		$original_user_id = get_current_user_id();

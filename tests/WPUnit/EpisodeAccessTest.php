@@ -75,7 +75,8 @@ class EpisodeAccessTest extends \Codeception\TestCase\WPTestCase {
 	protected function tearDown(): void {
 		// go_to() rewrites the request URI, which later feed tests read for the self link.
 		$_SERVER = $this->server_backup;
-		unset( $_COOKIE[ 'wp-postpass_' . COOKIEHASH ] );
+		unset( $_COOKIE[ 'wp-postpass_' . COOKIEHASH ], $_COOKIE[ LOGGED_IN_COOKIE ] );
+		$GLOBALS['wp_rest_auth_cookie'] = null;
 		delete_option( 'ss_podcasting_podmotor_account_api_token' );
 		delete_option( Settings_Controller::SETTINGS_BASE . 'is_podcast_private_' . $this->default_series_id );
 		delete_option( Settings_Controller::SETTINGS_BASE . 'is_podcast_private_' . $this->series_id );
@@ -603,6 +604,58 @@ class EpisodeAccessTest extends \Codeception\TestCase\WPTestCase {
 		$this->assertSame( $this->public_id, $response->get_data()['id'] );
 	}
 
+	/* Login cookie without a REST nonce */
+
+	public function test_rest_listing_hides_private_media_from_login_cookie_without_nonce() {
+		$editor = self::factory()->user->create( array( 'role' => 'editor' ) );
+		$first  = $this->create_private_series_episode();
+		$second = $this->create_private_series_episode();
+		$this->arrive_with_login_cookie_without_nonce( $editor );
+
+		$items = $this->rest_items( new \WP_REST_Request( 'GET', '/ssp/v1/episodes' ) );
+
+		// Two episodes: a user restored while preparing the first item would stay for the second.
+		$this->assert_rest_item_is_hidden( $items[ $first ] );
+		$this->assert_rest_item_is_hidden( $items[ $second ] );
+		$this->assertSame( 0, get_current_user_id() );
+	}
+
+	public function test_rest_listing_keeps_private_media_for_editor_with_nonce() {
+		$editor = self::factory()->user->create( array( 'role' => 'editor' ) );
+		$first  = $this->create_private_series_episode();
+		$second = $this->create_private_series_episode();
+		wp_set_current_user( $editor );
+
+		$items = $this->rest_items( $this->with_rest_nonce( new \WP_REST_Request( 'GET', '/ssp/v1/episodes' ) ) );
+
+		$this->assert_rest_item_is_visible( $items[ $first ] );
+		$this->assert_rest_item_is_visible( $items[ $second ] );
+	}
+
+	public function test_audio_player_endpoint_refuses_login_cookie_without_nonce() {
+		$editor     = self::factory()->user->create( array( 'role' => 'editor' ) );
+		$private_id = $this->create_private_series_episode();
+		$draft_id   = $this->create_episode( array( 'post_status' => 'draft' ) );
+		$this->arrive_with_login_cookie_without_nonce( $editor );
+
+		$this->assertSame( 401, rest_do_request( $this->audio_player_request( (string) $private_id ) )->get_status() );
+		$this->assertSame( 401, rest_do_request( $this->audio_player_request( (string) $draft_id ) )->get_status() );
+	}
+
+	public function test_audio_player_endpoint_serves_editor_with_nonce() {
+		$editor     = self::factory()->user->create( array( 'role' => 'editor' ) );
+		$private_id = $this->create_private_series_episode();
+		$draft_id   = $this->create_episode( array( 'post_status' => 'draft' ) );
+		wp_set_current_user( $editor );
+
+		foreach ( array( $private_id, $draft_id ) as $episode_id ) {
+			$response = rest_do_request( $this->with_rest_nonce( $this->audio_player_request( (string) $episode_id ) ) );
+
+			$this->assertSame( 200, $response->get_status() );
+			$this->assertNotEmpty( $response->get_data()['audio_player'] );
+		}
+	}
+
 	public function invalid_podcast_id_provider() {
 		return array(
 			'zero'             => array( '0' ),
@@ -841,6 +894,27 @@ class EpisodeAccessTest extends \Codeception\TestCase\WPTestCase {
 		$property->setAccessible( true );
 
 		return $property->getValue( ssp_app() );
+	}
+
+	/**
+	 * Sets up a logged-in browser request without a REST nonce and runs core's cookie check,
+	 * which drops the cookie user before any route runs.
+	 */
+	private function arrive_with_login_cookie_without_nonce( $user_id ) {
+		$_COOKIE[ LOGGED_IN_COOKIE ] = wp_generate_auth_cookie( $user_id, time() + HOUR_IN_SECONDS, 'logged_in' );
+		wp_set_current_user( $user_id );
+		$GLOBALS['wp_rest_auth_cookie'] = true;
+		unset( $_REQUEST['_wpnonce'], $_SERVER['HTTP_X_WP_NONCE'] );
+
+		$this->assertTrue( rest_cookie_check_errors( null ) );
+		$this->assertSame( 0, get_current_user_id(), 'Core treats a cookie without a nonce as anonymous.' );
+	}
+
+	/** Adds the REST nonce @wordpress/api-fetch sends, modelling a request whose nonce core already accepted. */
+	private function with_rest_nonce( $request ) {
+		$request->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
+
+		return $request;
 	}
 
 	/** Builds an audio player request for the given podcast ID (no ID param when null). */

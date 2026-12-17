@@ -2,6 +2,7 @@
 
 namespace Tests\WPUnit;
 
+use SeriouslySimplePodcasting\Rest\Castos_Request_Authenticator;
 use SeriouslySimplePodcasting\Rest\Episodes_Rest_Controller;
 
 /**
@@ -23,6 +24,10 @@ class EpisodesRestControllerCastosAuthTest extends \Codeception\TestCase\WPTestC
 	protected function setUp(): void {
 		parent::setUp();
 		update_option( 'ss_podcasting_podmotor_account_api_token', self::TOKEN );
+
+		// The WP test teardown unregisters custom post types and taxonomies after each test.
+		ssp_app()->get_service( 'cpt_podcast_handler' )->register_post_type();
+		ssp_app()->series_controller->register_taxonomy();
 		rest_get_server();
 	}
 
@@ -38,14 +43,37 @@ class EpisodesRestControllerCastosAuthTest extends \Codeception\TestCase\WPTestC
 		$body    = array( 'file' => array( 'id' => 1 ) );
 		$request = $this->action_bound_request( 'PUT', self::ROUTE, $body, time(), $this->nonce() );
 
-		$this->assertTrue( Episodes_Rest_Controller::validate_castos_authentication( $request, $body ) );
+		$this->assertTrue( Castos_Request_Authenticator::validate( $request, $body ) );
 	}
 
 	/** An authenticated GET collection request with an empty body authenticates. */
 	public function test_action_bound_get_with_empty_body_passes() {
 		$request = $this->action_bound_request( 'GET', '/ssp/v1/episodes', array(), time(), $this->nonce() );
 
-		$this->assertTrue( Episodes_Rest_Controller::validate_castos_authentication( $request, array() ) );
+		$this->assertTrue( Castos_Request_Authenticator::validate( $request, array() ) );
+	}
+
+	/** The backward-compatible validation wrapper returns the same result as the authenticator. */
+	public function test_validate_castos_authentication_wrapper_remains_compatible() {
+		$body      = array( 'file' => array( 'id' => 1 ) );
+		$timestamp = time();
+		$direct    = Castos_Request_Authenticator::validate( $this->action_bound_request( 'PUT', self::ROUTE, $body, $timestamp, $this->nonce() ), $body );
+		$wrapper   = Episodes_Rest_Controller::validate_castos_authentication( $this->action_bound_request( 'PUT', self::ROUTE, $body, $timestamp, $this->nonce() ), $body );
+
+		$this->assertSame( $direct, $wrapper );
+		$this->assertWPError( Castos_Request_Authenticator::validate( new \WP_REST_Request( 'GET', self::ROUTE ), array() ) );
+		$this->assertWPError( Episodes_Rest_Controller::validate_castos_authentication( new \WP_REST_Request( 'GET', self::ROUTE ), array() ) );
+	}
+
+	/** The backward-compatible authentication wrapper returns the same result as the authenticator. */
+	public function test_is_castos_authenticated_wrapper_remains_compatible() {
+		$timestamp = time();
+		$direct    = Castos_Request_Authenticator::is_authenticated( $this->action_bound_request( 'GET', self::ROUTE, array(), $timestamp, $this->nonce() ) );
+		$wrapper   = Episodes_Rest_Controller::is_castos_authenticated( $this->action_bound_request( 'GET', self::ROUTE, array(), $timestamp, $this->nonce() ) );
+
+		$this->assertSame( $direct, $wrapper );
+		$this->assertFalse( Castos_Request_Authenticator::is_authenticated( new \WP_REST_Request( 'GET', self::ROUTE ) ) );
+		$this->assertFalse( Episodes_Rest_Controller::is_castos_authenticated( new \WP_REST_Request( 'GET', self::ROUTE ) ) );
 	}
 
 	/** A Castos-authenticated edit-context collection includes every returned episode. */
@@ -91,6 +119,62 @@ class EpisodesRestControllerCastosAuthTest extends \Codeception\TestCase\WPTestC
 		$this->assertSame( 'Published raw title', $items[ $published_id ]['title']['raw'] );
 		$this->assertSame( 'Published raw content', $items[ $published_id ]['content']['raw'] );
 		$this->assertSame( 'Published raw excerpt', $items[ $published_id ]['excerpt']['raw'] );
+	}
+
+	/**
+	 * A signed collection request counts each private episode regardless of its author.
+	 *
+	 * @dataProvider castosPrivateCollectionProvider
+	 */
+	public function test_action_bound_get_collection_counts_all_private_episodes( $status_query ) {
+		$original_user_id = get_current_user_id();
+		$viewer_id        = self::factory()->user->create( array( 'role' => 'contributor' ) );
+		$owner_id         = self::factory()->user->create( array( 'role' => 'author' ) );
+		$other_id         = self::factory()->user->create( array( 'role' => 'author' ) );
+		$viewer           = new \WP_User( $viewer_id );
+		$viewer->add_cap( 'edit_podcasts' );
+		$private_ids = array(
+			self::factory()->post->create(
+				array(
+					'post_type'   => SSP_CPT_PODCAST,
+					'post_status' => 'private',
+					'post_author' => $owner_id,
+				)
+			),
+			self::factory()->post->create(
+				array(
+					'post_type'   => SSP_CPT_PODCAST,
+					'post_status' => 'private',
+					'post_author' => $other_id,
+				)
+			),
+		);
+
+		try {
+			wp_set_current_user( $viewer_id );
+			$query = array_merge( array( 'per_page' => 10, 'page' => 1 ), $status_query );
+			$request = $this->action_bound_request( 'GET', '/ssp/v1/episodes', array(), time(), $this->nonce(), $query );
+			$response = rest_do_request( $request );
+		} finally {
+			$viewer->remove_cap( 'edit_podcasts' );
+			wp_set_current_user( $original_user_id );
+		}
+
+		$this->assertSame( 200, $response->get_status() );
+		$ids = $this->response_ids( $response );
+		$this->assertCount( count( $private_ids ), $ids );
+		foreach ( $private_ids as $private_id ) {
+			$this->assertContains( $private_id, $ids );
+		}
+		$this->assertSame( count( $private_ids ), (int) $response->get_headers()['X-WP-Total'] );
+		$this->assertSame( 1, (int) $response->get_headers()['X-WP-TotalPages'] );
+	}
+
+	public function castosPrivateCollectionProvider() {
+		return array(
+			'explicit private status' => array( array( 'status' => 'private' ) ),
+			'default collection status' => array( array() ),
+		);
 	}
 
 	/** An explicit published status restricts a Castos-authenticated collection. */
@@ -172,7 +256,7 @@ class EpisodesRestControllerCastosAuthTest extends \Codeception\TestCase\WPTestC
 		$signature = $this->action_bound_signature( 'GET', self::ROUTE, $body, $timestamp, $nonce );
 		$request   = $this->request( 'PUT', self::ROUTE, $body, $timestamp, $signature, $nonce );
 
-		$this->assertWPError( Episodes_Rest_Controller::validate_castos_authentication( $request, $body ) );
+		$this->assertWPError( Castos_Request_Authenticator::validate( $request, $body ) );
 	}
 
 	/** Signature is bound to the request path — a path mismatch (retargeting) is rejected. */
@@ -184,7 +268,7 @@ class EpisodesRestControllerCastosAuthTest extends \Codeception\TestCase\WPTestC
 		$signature = $this->action_bound_signature( 'PUT', self::ROUTE, $body, $timestamp, $nonce );
 		$request   = $this->request( 'PUT', '/ssp/v1/episodes/456', $body, $timestamp, $signature, $nonce );
 
-		$this->assertWPError( Episodes_Rest_Controller::validate_castos_authentication( $request, $body ) );
+		$this->assertWPError( Castos_Request_Authenticator::validate( $request, $body ) );
 	}
 
 	/** Signature is bound to the body — a body mismatch is rejected. */
@@ -195,7 +279,7 @@ class EpisodesRestControllerCastosAuthTest extends \Codeception\TestCase\WPTestC
 		$tampered  = array( 'file' => array( 'id' => 999 ) );
 		$request   = $this->request( 'PUT', self::ROUTE, $tampered, $timestamp, $signature, $nonce );
 
-		$this->assertWPError( Episodes_Rest_Controller::validate_castos_authentication( $request, $tampered ) );
+		$this->assertWPError( Castos_Request_Authenticator::validate( $request, $tampered ) );
 	}
 
 	/** An expired timestamp is rejected regardless of signature validity. */
@@ -203,7 +287,7 @@ class EpisodesRestControllerCastosAuthTest extends \Codeception\TestCase\WPTestC
 		$body    = array( 'file' => array( 'id' => 1 ) );
 		$request = $this->action_bound_request( 'PUT', self::ROUTE, $body, time() - 11 * MINUTE_IN_SECONDS, $this->nonce() );
 
-		$this->assertWPError( Episodes_Rest_Controller::validate_castos_authentication( $request, $body ) );
+		$this->assertWPError( Castos_Request_Authenticator::validate( $request, $body ) );
 	}
 
 	/** A replayed nonce is rejected on the second use within the freshness window. */
@@ -212,13 +296,13 @@ class EpisodesRestControllerCastosAuthTest extends \Codeception\TestCase\WPTestC
 		$timestamp = time();
 		$nonce     = $this->nonce();
 
-		$first = Episodes_Rest_Controller::validate_castos_authentication(
+		$first = Castos_Request_Authenticator::validate(
 			$this->action_bound_request( 'PUT', self::ROUTE, $body, $timestamp, $nonce ),
 			$body
 		);
 		$this->assertTrue( $first, 'First use of the nonce should authenticate' );
 
-		$second = Episodes_Rest_Controller::validate_castos_authentication(
+		$second = Castos_Request_Authenticator::validate(
 			$this->action_bound_request( 'PUT', self::ROUTE, $body, $timestamp, $nonce ),
 			$body
 		);
@@ -234,7 +318,7 @@ class EpisodesRestControllerCastosAuthTest extends \Codeception\TestCase\WPTestC
 		// Valid action-bound signature, but the nonce header is withheld.
 		$request = $this->request( 'PUT', self::ROUTE, $body, $timestamp, $signature, null );
 
-		$this->assertWPError( Episodes_Rest_Controller::validate_castos_authentication( $request, $body ) );
+		$this->assertWPError( Castos_Request_Authenticator::validate( $request, $body ) );
 	}
 
 	/** An authenticated GET carrying real query params authenticates when the query is signed. */
@@ -242,7 +326,7 @@ class EpisodesRestControllerCastosAuthTest extends \Codeception\TestCase\WPTestC
 		$query   = array( 'per_page' => 25, 'page' => 2, 'castos-nonce' => 1700000000 );
 		$request = $this->action_bound_request( 'GET', '/ssp/v1/podcasts/42/episodes', array(), time(), $this->nonce(), $query );
 
-		$this->assertTrue( Episodes_Rest_Controller::validate_castos_authentication( $request, array() ) );
+		$this->assertTrue( Castos_Request_Authenticator::validate( $request, array() ) );
 	}
 
 	/** Signature is bound to the query — mutating a signed query value is rejected. */
@@ -253,7 +337,7 @@ class EpisodesRestControllerCastosAuthTest extends \Codeception\TestCase\WPTestC
 		// Signed page=2, sent page=99.
 		$request   = $this->request( 'GET', '/ssp/v1/podcasts/42/episodes', array(), $timestamp, $signature, $nonce, array( 'per_page' => 25, 'page' => 99 ) );
 
-		$this->assertWPError( Episodes_Rest_Controller::validate_castos_authentication( $request, array() ) );
+		$this->assertWPError( Castos_Request_Authenticator::validate( $request, array() ) );
 	}
 
 	/** An on-path attacker injecting an authority-bearing query param onto a signed GET is rejected. */
@@ -266,7 +350,7 @@ class EpisodesRestControllerCastosAuthTest extends \Codeception\TestCase\WPTestC
 		$tampered  = $signed + array( 'filter' => array( 'post_status' => 'private' ) );
 		$request   = $this->request( 'GET', '/ssp/v1/podcasts/42/episodes', array(), $timestamp, $signature, $nonce, $tampered );
 
-		$this->assertWPError( Episodes_Rest_Controller::validate_castos_authentication( $request, array() ) );
+		$this->assertWPError( Castos_Request_Authenticator::validate( $request, array() ) );
 	}
 
 	/** Query key order is irrelevant — both sides ksort before signing. */
@@ -278,7 +362,7 @@ class EpisodesRestControllerCastosAuthTest extends \Codeception\TestCase\WPTestC
 		// ...send the reverse order; the ksort on both sides makes the signature still match.
 		$request   = $this->request( 'GET', '/ssp/v1/podcasts/42/episodes', array(), $timestamp, $signature, $nonce, array( 'per_page' => 25, 'page' => 2 ) );
 
-		$this->assertTrue( Episodes_Rest_Controller::validate_castos_authentication( $request, array() ) );
+		$this->assertTrue( Castos_Request_Authenticator::validate( $request, array() ) );
 	}
 
 	/**
@@ -304,6 +388,151 @@ class EpisodesRestControllerCastosAuthTest extends \Codeception\TestCase\WPTestC
 		$this->assertSame( $expected, hash_hmac( 'sha256', $message, self::TOKEN ) );
 	}
 
+	/**
+	 * Castos collection parameters keep their existing WP_Query shape when sent at the top level.
+	 */
+	public function test_action_bound_get_collection_preserves_query_shape() {
+		$episodes = array(
+			'latest' => self::factory()->post->create(
+				array(
+					'post_type'     => SSP_CPT_PODCAST,
+					'post_status'   => 'publish',
+					'post_title'    => 'Castos latest episode',
+					'post_date'     => '2023-01-01 00:00:00',
+					'post_date_gmt' => '2023-01-01 00:00:00',
+				)
+			),
+			'oldest' => self::factory()->post->create(
+				array(
+					'post_type'     => SSP_CPT_PODCAST,
+					'post_status'   => 'publish',
+					'post_title'    => 'Castos oldest episode',
+					'post_date'     => '2020-01-01 00:00:00',
+					'post_date_gmt' => '2020-01-01 00:00:00',
+				)
+			),
+			'newest' => self::factory()->post->create(
+				array(
+					'post_type'     => SSP_CPT_PODCAST,
+					'post_status'   => 'publish',
+					'post_title'    => 'Castos newest episode',
+					'post_date'     => '2022-01-01 00:00:00',
+					'post_date_gmt' => '2022-01-01 00:00:00',
+				)
+			),
+			'middle' => self::factory()->post->create(
+				array(
+					'post_type'     => SSP_CPT_PODCAST,
+					'post_status'   => 'publish',
+					'post_title'    => 'Castos middle episode',
+					'post_date'     => '2021-01-01 00:00:00',
+					'post_date_gmt' => '2021-01-01 00:00:00',
+				)
+			),
+		);
+		$cases = array(
+			'page' => array(
+				'query'        => array( 'per_page' => 2, 'page' => 2 ),
+				'expected_ids' => array( $episodes['middle'], $episodes['oldest'] ),
+				'expected_args' => array(
+					'posts_per_page' => 2,
+					'paged'          => 2,
+				),
+			),
+			'offset' => array(
+				'query'        => array( 'orderby' => 'id', 'per_page' => 2, 'offset' => 1 ),
+				'expected_ids' => array( $episodes['newest'], $episodes['oldest'] ),
+				'expected_args' => array(
+					'orderby'        => 'id',
+					'posts_per_page' => 2,
+					'offset'         => 1,
+				),
+			),
+		);
+
+		foreach ( $cases as $label => $case ) {
+			$captured = array();
+			$recorder = function ( $args ) use ( &$captured ) {
+				$captured = $args;
+
+				return $args;
+			};
+			add_filter( 'rest_episode_query', $recorder );
+
+			try {
+				wp_set_current_user( 0 );
+				$response = rest_do_request(
+					$this->action_bound_request( 'GET', '/ssp/v1/episodes', array(), time(), $this->nonce(), $case['query'] )
+				);
+			} finally {
+				remove_filter( 'rest_episode_query', $recorder );
+			}
+
+			$this->assertSame( 200, $response->get_status(), $label );
+			$this->assertSame( $case['expected_ids'], $this->response_ids( $response ), $label );
+			$this->assertSame( array( 'publish', 'private' ), $captured['post_status'], $label . ' Castos authentication' );
+			foreach ( $case['expected_args'] as $key => $value ) {
+				$this->assertSame( $value, $captured[ $key ], $label . ' ' . $key );
+			}
+		}
+	}
+
+	/**
+	 * Castos callers receive the same strict filter allowlist as anonymous and editor callers.
+	 */
+	public function test_action_bound_get_collection_strictly_sanitizes_filter() {
+		$matching_id = self::factory()->post->create(
+			array(
+				'post_type'   => SSP_CPT_PODCAST,
+				'post_status' => 'publish',
+				'post_title'  => 'Castos filter episode',
+			)
+		);
+		$captured = array();
+		$recorder = function ( $args ) use ( &$captured ) {
+			$captured = $args;
+
+			return $args;
+		};
+		add_filter( 'rest_episode_query', $recorder );
+
+		$query = array(
+			'per_page' => 10,
+			'page'     => 1,
+			'filter'   => array(
+				's'              => 'Castos filter',
+				'orderby'        => 'title',
+				'order'          => 'asc',
+				'posts_per_page' => 1,
+				'paged'          => 1,
+				'offset'         => 0,
+				'date_query'     => array( array( 'year' => 1999 ) ),
+				'post_status'    => 'draft',
+				'post_type'      => 'page',
+				'meta_query'     => array( array( 'key' => '_example_meta', 'value' => 'x' ) ),
+			),
+		);
+
+		try {
+			wp_set_current_user( 0 );
+			$response = rest_do_request( $this->action_bound_request( 'GET', '/ssp/v1/episodes', array(), time(), $this->nonce(), $query ) );
+		} finally {
+			remove_filter( 'rest_episode_query', $recorder );
+		}
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertArrayHasKey( $matching_id, $this->get_items_by_id( $response ) );
+		$this->assertSame( 'Castos filter', $captured['s'] );
+		$this->assertSame( 'title', $captured['orderby'] );
+		$this->assertSame( 'asc', $captured['order'] );
+		$this->assertSame( 1, $captured['posts_per_page'] );
+		$this->assertSame( 0, $captured['offset'] );
+		$this->assertSame( array(), $captured['date_query'] );
+		$this->assertSame( array( 'publish', 'private' ), $captured['post_status'] );
+		$this->assertNotContains( 'page', (array) $captured['post_type'] );
+		$this->assertArrayNotHasKey( 'meta_query', $captured );
+	}
+
 	private function get_items_by_id( $response ) {
 		$items = array();
 
@@ -314,6 +543,10 @@ class EpisodesRestControllerCastosAuthTest extends \Codeception\TestCase\WPTestC
 		}
 
 		return $items;
+	}
+
+	private function response_ids( $response ) {
+		return array_map( 'intval', wp_list_pluck( (array) $response->get_data(), 'id' ) );
 	}
 
 	private function nonce() {

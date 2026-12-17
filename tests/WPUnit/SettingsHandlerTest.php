@@ -16,6 +16,11 @@ class SettingsHandlerTest extends \Codeception\TestCase\WPTestCase {
 		$this->default_series_id = ssp_get_default_series_id();
 	}
 
+	protected function tearDown(): void {
+		unregister_setting( 'ss_podcasting', 'ss_podcasting_protection_password' );
+		parent::tearDown();
+	}
+
 	/**
 	 * @covers \SeriouslySimplePodcasting\Handlers\Settings_Handler::get_podcasts_list
 	 */
@@ -106,6 +111,60 @@ class SettingsHandlerTest extends \Codeception\TestCase\WPTestCase {
 			1,
 			substr_count( $html, '(default)' ),
 			'Feed link HTML must contain "(default)" exactly once'
+		);
+	}
+
+	/**
+	 * An updated credential is stored in the current format.
+	 */
+	public function testUpdatedCredentialIsStoredInCurrentFormat() {
+		$option_name = 'ss_podcasting_protection_password';
+		update_option( $option_name, 'stored-entry' );
+		$this->registerPasswordSanitizer();
+
+		$credential = 'replacement-entry';
+		update_option( $option_name, $credential );
+
+		$stored_value = get_option( $option_name );
+		$this->assertNotSame( '75e74fd4c8b18985d6af6900310ff289', $stored_value, 'The stored value uses the current format.' );
+		$this->assertTrue( wp_check_password( $credential, $stored_value ) );
+	}
+
+	/**
+	 * An empty field leaves the stored value unchanged.
+	 */
+	public function testBlankCredentialLeavesStoredValueUnchanged() {
+		$option_name  = 'ss_podcasting_protection_password';
+		$stored_value = wp_hash_password( 'saved-entry' );
+		update_option( $option_name, $stored_value );
+		$this->registerPasswordSanitizer();
+
+		update_option( $option_name, '' );
+
+		$this->assertSame( $stored_value, get_option( $option_name ) );
+	}
+
+	/**
+	 * An initial credential is stored in the current format.
+	 */
+	public function testInitialCredentialIsStoredInCurrentFormat() {
+		$option_name = 'ss_podcasting_protection_password';
+		$credential  = 'initial-entry';
+		delete_option( $option_name );
+		$this->registerPasswordSanitizer();
+
+		update_option( $option_name, $credential );
+
+		$stored_value = get_option( $option_name );
+		$this->assertNotSame( 'd765649e831f2eb3b10501380bfb1790', $stored_value, 'The stored value uses the current format.' );
+		$this->assertTrue( wp_check_password( $credential, $stored_value ) );
+	}
+
+	protected function registerPasswordSanitizer(): void {
+		register_setting(
+			'ss_podcasting',
+			'ss_podcasting_protection_password',
+			array( $this->handler, 'encode_password' )
 		);
 	}
 

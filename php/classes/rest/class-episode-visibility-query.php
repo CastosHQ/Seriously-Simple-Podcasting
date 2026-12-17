@@ -155,14 +155,17 @@ class Episode_Visibility_Query {
 			return current_user_can( $capability ) ? null : '';
 		}
 
-		$all_statuses = array();
-		$own_statuses = array();
+		$all_statuses    = array();
+		$own_statuses    = array();
+		$others_statuses = array();
 		foreach ( $restricted_statuses as $status => $status_object ) {
 			$access_level = $this->get_status_access_level( $post_type_object, $status, $status_object, $context, $user_id );
 			if ( 'all' === $access_level ) {
 				$all_statuses[] = $status;
 			} elseif ( 'own' === $access_level ) {
 				$own_statuses[] = $status;
+			} elseif ( 'others' === $access_level ) {
+				$others_statuses[] = $status;
 			}
 		}
 
@@ -177,6 +180,10 @@ class Episode_Visibility_Query {
 		if ( ! empty( $own_statuses ) ) {
 			$status_clauses[] = '(' . $this->get_in_clause( 'post_status', $own_statuses ) . ' AND '
 				. $wpdb->prepare( "{$wpdb->posts}.post_author = %d", $user_id ) . ')';
+		}
+		if ( ! empty( $others_statuses ) ) {
+			$status_clauses[] = '(' . $this->get_in_clause( 'post_status', $others_statuses ) . ' AND '
+				. $wpdb->prepare( "{$wpdb->posts}.post_author <> %d", $user_id ) . ')';
 		}
 
 		if ( empty( $status_clauses ) ) {
@@ -199,7 +206,7 @@ class Episode_Visibility_Query {
 	 * @param string       $context          Requested REST context.
 	 * @param int          $user_id          Current user ID.
 	 *
-	 * @return string all, own, or none.
+	 * @return string all, own, others (other authors' posts only), or none.
 	 */
 	private function get_status_access_level( $post_type_object, $status, $status_object, $context, $user_id ) {
 		$caps = $post_type_object->cap;
@@ -221,11 +228,11 @@ class Episode_Visibility_Query {
 		$has_own_access   = $user_id > 0 && current_user_can( $own_capability );
 		$has_other_access = ! in_array( false, array_map( 'current_user_can', $other_capabilities ), true );
 
-		if ( ! $has_own_access ) {
-			return 'none';
+		if ( $has_own_access ) {
+			return $has_other_access ? 'all' : 'own';
 		}
 
-		return $has_other_access ? 'all' : 'own';
+		return $has_other_access ? 'others' : 'none';
 	}
 
 	/**

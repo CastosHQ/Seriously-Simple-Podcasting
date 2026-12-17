@@ -1460,6 +1460,53 @@ class EpisodesRestControllerTest extends \Codeception\TestCase\WPTestCase {
 		$this->assertSame( 1, (int) $editor_response->get_headers()['X-WP-Total'] );
 	}
 
+	/** An other author's draft is included when only other-author rights are available. */
+	public function testOtherAuthorDraftIsIncludedWhenOnlyOtherAuthorRightsAreAvailable() {
+		$original_user_id = get_current_user_id();
+		$viewer_id        = self::factory()->user->create();
+		$other_author_id  = self::factory()->user->create( array( 'role' => 'author' ) );
+		$viewer           = new \WP_User( $viewer_id );
+		$post_type        = 'ssp_custom_episode';
+		$viewer->set_role( '' );
+		$viewer->add_cap( 'edit_posts' );
+		$viewer->add_cap( 'edit_podcasts' );
+		$viewer->add_cap( 'edit_custom_episodes' );
+		$viewer->add_cap( 'edit_others_custom_episodes' );
+		register_post_type(
+			$post_type,
+			array(
+				'public'          => true,
+				'show_in_rest'    => true,
+				'capability_type' => 'custom_episode',
+				'map_meta_cap'    => true,
+			)
+		);
+
+		try {
+			update_option( 'ss_podcasting_use_post_types', array( $post_type ) );
+			$other_draft_id = $this->create_episode( 'draft', $other_author_id, array( 'post_type' => $post_type ) );
+			$this->create_episode( 'draft', $viewer_id, array( 'post_type' => $post_type ) );
+
+			wp_set_current_user( $viewer_id );
+			$response = $this->with_fresh_rest_server(
+				function () {
+					return $this->rest_episode_request( array( 'status' => 'draft', 'per_page' => 10 ) );
+				}
+			);
+		} finally {
+			unregister_post_type( $post_type );
+			$viewer->remove_cap( 'edit_posts' );
+			$viewer->remove_cap( 'edit_podcasts' );
+			$viewer->remove_cap( 'edit_custom_episodes' );
+			$viewer->remove_cap( 'edit_others_custom_episodes' );
+			wp_set_current_user( $original_user_id );
+		}
+
+		$this->assertSame( 200, $response->get_status(), wp_json_encode( $response->get_data() ) );
+		$this->assertSame( array( $other_draft_id ), $this->response_ids( $response ) );
+		$this->assertSame( 1, (int) $response->get_headers()['X-WP-Total'] );
+	}
+
 	/** A non-REST episode type is excluded from an anonymous collection. */
 	public function testNonRestPostTypeIsExcludedFromAnonymousCollection() {
 		$original_user_id = get_current_user_id();

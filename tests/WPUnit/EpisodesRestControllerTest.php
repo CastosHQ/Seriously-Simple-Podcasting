@@ -2,6 +2,7 @@
 
 namespace Tests\WPUnit;
 
+use SeriouslySimplePodcasting\Rest\Castos_Request_Authenticator;
 use SeriouslySimplePodcasting\Rest\Episodes_Rest_Controller;
 
 class EpisodesRestControllerTest extends \Codeception\TestCase\WPTestCase {
@@ -18,6 +19,10 @@ class EpisodesRestControllerTest extends \Codeception\TestCase\WPTestCase {
 		$this->had_use_post_types_option      = false !== $this->original_use_post_types_option;
 		update_option( 'ss_podcasting_use_post_types', array() );
 		wp_cache_flush();
+
+		// The WP test teardown unregisters custom post types and taxonomies after each test.
+		ssp_app()->get_service( 'cpt_podcast_handler' )->register_post_type();
+		ssp_app()->series_controller->register_taxonomy();
 	}
 
 	protected function tearDown(): void {
@@ -30,32 +35,6 @@ class EpisodesRestControllerTest extends \Codeception\TestCase\WPTestCase {
 		unset( $_COOKIE[ LOGGED_IN_COOKIE ] );
 		wp_set_current_user( 0 );
 		parent::tearDown();
-	}
-
-	/**
-	 * The nonce gate grants cookie-derived privilege only for a valid wp_rest nonce.
-	 */
-	public function testHasValidRestNonceOnlyAcceptsValidNonce() {
-		$editor = self::factory()->user->create( array( 'role' => 'administrator' ) );
-		wp_set_current_user( $editor );
-
-		$method = new \ReflectionMethod( Episodes_Rest_Controller::class, 'has_valid_rest_nonce' );
-		$method->setAccessible( true );
-
-		$missing = new \WP_REST_Request( 'GET', '/ssp/v1/episodes' );
-		$this->assertFalse( $method->invoke( null, $missing ), 'No nonce must not grant privilege' );
-
-		$invalid = new \WP_REST_Request( 'GET', '/ssp/v1/episodes' );
-		$invalid->set_header( 'X-WP-Nonce', 'not-a-real-nonce' );
-		$this->assertFalse( $method->invoke( null, $invalid ), 'An invalid nonce must not grant privilege' );
-
-		$non_scalar = new \WP_REST_Request( 'GET', '/ssp/v1/episodes' );
-		$non_scalar->set_param( '_wpnonce', array( 'x' ) );
-		$this->assertFalse( $method->invoke( null, $non_scalar ), 'A non-scalar _wpnonce must not grant privilege' );
-
-		$valid = new \WP_REST_Request( 'GET', '/ssp/v1/episodes' );
-		$valid->set_header( 'X-WP-Nonce', wp_create_nonce( 'wp_rest' ) );
-		$this->assertTrue( $method->invoke( null, $valid ), 'A valid wp_rest nonce must grant privilege' );
 	}
 
 	/**
@@ -321,22 +300,9 @@ class EpisodesRestControllerTest extends \Codeception\TestCase\WPTestCase {
 		}
 	}
 
-	/** Clears the request-scoped privacy filter state between simulated REST requests. */
+	/** Clears the request-scoped Castos authentication state between simulated REST requests. */
 	private function reset_rest_privacy_auth_cache() {
-		global $wp_filter;
-		foreach ( $wp_filter[ 'rest_prepare_' . SSP_CPT_PODCAST ]->callbacks as $priority_callbacks ) {
-			foreach ( $priority_callbacks as $callback ) {
-				$function = $callback['function'];
-				if ( ! is_array( $function ) || 'maybe_hide_meta_for_private_podcast' !== $function[1] ) {
-					continue;
-				}
-				$property = new \ReflectionProperty( $function[0], 'cookie_authenticated' );
-				$property->setAccessible( true );
-				$property->setValue( $function[0], false );
-			}
-		}
-
-		$property = new \ReflectionProperty( Episodes_Rest_Controller::class, 'castos_authenticated_request' );
+		$property = new \ReflectionProperty( Castos_Request_Authenticator::class, 'authenticated_request' );
 		$property->setAccessible( true );
 		$property->setValue( null, null );
 	}
@@ -535,67 +501,26 @@ class EpisodesRestControllerTest extends \Codeception\TestCase\WPTestCase {
 	}
 
 	/**
-	 * Test that the filter parameter cannot override post_status for unauthenticated requests.
+	 * Test that only allowlisted keys survive.
 	 */
-	public function testFilterCannotOverridePostStatusForUnauthenticated() {
+	public function testOnlyAllowlistedKeysPass() {
 		$controller = $this->make_controller();
 
 		$method = new \ReflectionMethod( $controller, 'sanitize_filter_args' );
 		$method->setAccessible( true );
 
 		$filter = array(
-			'post_status' => 'draft',
-			'post_type'   => 'page',
-			's'           => 'test',
-		);
-
-		$result = $method->invoke( $controller, $filter, false );
-
-		$this->assertArrayNotHasKey( 'post_status', $result, 'filter[post_status] should be stripped for unauthenticated requests' );
-		$this->assertArrayNotHasKey( 'post_type', $result, 'filter[post_type] should be stripped for unauthenticated requests' );
-	}
-
-	/**
-	 * Test that authenticated users can use filter params.
-	 */
-	public function testFilterAllowedForAuthenticatedRequests() {
-		$controller = $this->make_controller();
-
-		$method = new \ReflectionMethod( $controller, 'sanitize_filter_args' );
-		$method->setAccessible( true );
-
-		$filter = array(
-			'post_status' => 'draft',
-			'post_type'   => 'page',
-			's'           => 'test',
-		);
-
-		$result = $method->invoke( $controller, $filter, true );
-
-		$this->assertArrayHasKey( 'post_status', $result );
-		$this->assertArrayHasKey( 'post_type', $result );
-	}
-
-	/**
-	 * Test that only allowlisted keys survive for unauthenticated users.
-	 */
-	public function testOnlyAllowlistedKeysPassForUnauthenticated() {
-		$controller = $this->make_controller();
-
-		$method = new \ReflectionMethod( $controller, 'sanitize_filter_args' );
-		$method->setAccessible( true );
-
-		$filter = array(
-			'meta_query'       => array( array( 'key' => '_secret', 'value' => 'x' ) ),
-			'meta_key'         => '_secret',
+			'meta_query'       => array( array( 'key' => '_example_meta', 'value' => 'x' ) ),
+			'meta_key'         => '_example_meta',
 			'nopaging'         => true,
 			'has_password'     => true,
 			'suppress_filters' => true,
+			'date_query'       => '2026',
 			's'                => 'test',
 			'posts_per_page'   => 10,
 		);
 
-		$result = $method->invoke( $controller, $filter, false );
+		$result = $method->invoke( $controller, $filter );
 
 		$this->assertArrayHasKey( 's', $result );
 		$this->assertArrayHasKey( 'posts_per_page', $result );
@@ -604,6 +529,1359 @@ class EpisodesRestControllerTest extends \Codeception\TestCase\WPTestCase {
 		$this->assertArrayNotHasKey( 'nopaging', $result );
 		$this->assertArrayNotHasKey( 'has_password', $result );
 		$this->assertArrayNotHasKey( 'suppress_filters', $result );
+		$this->assertArrayNotHasKey( 'date_query', $result );
+	}
+
+	/**
+	 * Non-scalar filter values are discarded without emitting PHP warnings.
+	 */
+	public function testNonScalarFilterValuesAreDroppedWithoutWarnings() {
+		$controller = $this->make_controller();
+		$method     = new \ReflectionMethod( $controller, 'sanitize_filter_args' );
+		$method->setAccessible( true );
+		$warnings = array();
+
+		set_error_handler(
+			function ( $severity, $message ) use ( &$warnings ) {
+				if ( E_WARNING === $severity ) {
+					$warnings[] = $message;
+
+					return true;
+				}
+
+				return false;
+			}
+		);
+
+		try {
+			$result = $method->invoke(
+				$controller,
+				array(
+					's'              => array( 'episode' ),
+					'orderby'        => array( 'date' ),
+					'order'          => array( 'asc' ),
+					'posts_per_page' => array( 10 ),
+					'paged'          => array( 1 ),
+					'offset'         => array( 0 ),
+					'date_query'     => array( array( 'year' => 2026 ) ),
+				)
+			);
+		} finally {
+			restore_error_handler();
+		}
+
+		$this->assertSame( array(), $warnings );
+		$this->assertSame( array(), $result );
+	}
+
+	/**
+	 * Invalid scalar sort values retain the endpoint defaults.
+	 */
+	public function testInvalidScalarSortValuesFallBackToDefaults() {
+		$controller = $this->make_controller();
+		$method     = new \ReflectionMethod( $controller, 'sanitize_filter_args' );
+		$method->setAccessible( true );
+
+		$result = $method->invoke(
+			$controller,
+			array(
+				'orderby' => 'modified',
+				'order'   => 'sideways',
+			)
+		);
+
+		$this->assertSame( 'date', $result['orderby'] );
+		$this->assertSame( 'desc', $result['order'] );
+
+		$normalized = $method->invoke(
+			$controller,
+			array(
+				'order' => 'ASC',
+				's'     => 'Episode <em>search</em>',
+			)
+		);
+
+		$this->assertSame( 'asc', $normalized['order'] );
+		$this->assertSame( 'Episode search', $normalized['s'] );
+	}
+
+	/**
+	 * Numeric filter values are cast and bounded before reaching WP_Query.
+	 *
+	 * @dataProvider numericFilterValuesProvider
+	 */
+	public function testNumericFilterValuesAreNormalized( $key, $value, $expected ) {
+		$captured = array();
+		$recorder = function ( $args ) use ( &$captured ) {
+			$captured = $args;
+
+			return $args;
+		};
+		add_filter( 'rest_episode_query', $recorder );
+
+		try {
+			$response = $this->rest_episode_request(
+				array(
+					'filter' => array( $key => $value ),
+				)
+			);
+		} finally {
+			remove_filter( 'rest_episode_query', $recorder );
+		}
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertSame( $expected, $captured[ $key ] );
+	}
+
+	public function numericFilterValuesProvider() {
+		return array(
+			'posts per page cast' => array( 'posts_per_page', '2', 2 ),
+			'posts per page minimum' => array( 'posts_per_page', '0', 1 ),
+			'posts per page maximum' => array( 'posts_per_page', '501', 500 ),
+			'paged cast'            => array( 'paged', '3', 3 ),
+			'paged minimum'         => array( 'paged', '0', 1 ),
+			'offset cast'           => array( 'offset', '3', 3 ),
+			'offset invalid'        => array( 'offset', 'abc', 0 ),
+		);
+	}
+
+	/**
+	 * The allowlisted filter keys work for anonymous and authenticated REST callers, while
+	 * unlisted WP_Query arguments remain unavailable to both.
+	 */
+	public function testAllowlistedFilterKeysWorkForAnonymousAndEditors() {
+		$owner_id  = self::factory()->user->create( array( 'role' => 'administrator' ) );
+		$editor_id = self::factory()->user->create( array( 'role' => 'editor' ) );
+		$episode_id = $this->create_episode(
+			'publish',
+			$owner_id,
+			array( 'post_title' => 'Allowlisted filter episode' )
+		);
+
+		foreach ( array( 'anonymous' => 0, 'editor' => $editor_id ) as $label => $user_id ) {
+			wp_set_current_user( $user_id );
+
+			$captured = array();
+			$recorder = function ( $args ) use ( &$captured ) {
+				$captured = $args;
+
+				return $args;
+			};
+			add_filter( 'rest_episode_query', $recorder );
+
+			try {
+				$response = $this->rest_episode_request(
+					array(
+						'filter' => array(
+							's'             => 'Allowlisted filter',
+							'orderby'       => 'title',
+							'order'         => 'asc',
+							'posts_per_page' => 1,
+							'paged'         => 1,
+							'offset'        => 0,
+							'post_status'   => 'draft',
+							'post_type'     => 'page',
+							'meta_query'    => array( array( 'key' => '_example_meta', 'value' => 'x' ) ),
+							'date_query'    => array( array( 'year' => 1999 ) ),
+						),
+					)
+				);
+			} finally {
+				remove_filter( 'rest_episode_query', $recorder );
+			}
+
+			$this->assertSame( 200, $response->get_status(), $label );
+			$this->assertContains( $episode_id, $this->response_ids( $response ), $label );
+			$this->assertSame( 'Allowlisted filter', $captured['s'], $label );
+			$this->assertSame( 'title', $captured['orderby'], $label );
+			$this->assertSame( 'asc', $captured['order'], $label );
+			$this->assertSame( 1, $captured['posts_per_page'], $label );
+			$this->assertSame( 0, $captured['offset'], $label );
+			$this->assertSame( 'publish', $captured['post_status'], $label );
+			$this->assertNotContains( 'page', (array) $captured['post_type'], $label );
+			$this->assertArrayNotHasKey( 'meta_query', $captured, $label );
+			$this->assertSame( array(), $captured['date_query'], $label );
+		}
+	}
+
+	/**
+	 * A plain date_query filter does not change the episode collection.
+	 *
+	 * @dataProvider dateQueryFilterCallersProvider
+	 */
+	public function testDateQueryInFilterDoesNotAffectResults( $label, $authenticated ) {
+		global $wp_rest_auth_cookie;
+
+		$owner_id  = self::factory()->user->create( array( 'role' => 'administrator' ) );
+		$episode_id = $this->create_episode(
+			'publish',
+			$owner_id,
+			array(
+				'post_date'     => '2024-01-01 00:00:00',
+				'post_date_gmt' => '2024-01-01 00:00:00',
+			)
+		);
+		$original_user_id           = get_current_user_id();
+		$had_cookie                 = array_key_exists( LOGGED_IN_COOKIE, $_COOKIE );
+		$original_cookie            = $had_cookie ? $_COOKIE[ LOGGED_IN_COOKIE ] : null;
+		$had_http_wp_nonce          = array_key_exists( 'HTTP_X_WP_NONCE', $_SERVER );
+		$original_http_wp_nonce     = $had_http_wp_nonce ? $_SERVER['HTTP_X_WP_NONCE'] : null;
+		$had_rest_auth_cookie       = array_key_exists( 'wp_rest_auth_cookie', $GLOBALS );
+		$original_rest_auth_cookie  = $had_rest_auth_cookie ? $wp_rest_auth_cookie : null;
+		$headers                    = array();
+
+		try {
+			wp_set_current_user( 0 );
+
+			if ( $authenticated ) {
+				$user_id = self::factory()->user->create( array( 'role' => 'contributor' ) );
+				wp_set_current_user( $user_id );
+				$_COOKIE[ LOGGED_IN_COOKIE ] = wp_generate_auth_cookie( $user_id, time() + HOUR_IN_SECONDS, 'logged_in' );
+				$headers['X-WP-Nonce']       = wp_create_nonce( 'wp_rest' );
+				$_SERVER['HTTP_X_WP_NONCE'] = $headers['X-WP-Nonce'];
+				$wp_rest_auth_cookie       = true;
+				$this->assertTrue( rest_cookie_check_errors( null ), $label . ' REST nonce' );
+				$this->assertSame( $user_id, get_current_user_id(), $label . ' current user' );
+			} else {
+				unset( $_COOKIE[ LOGGED_IN_COOKIE ] );
+				unset( $_SERVER['HTTP_X_WP_NONCE'] );
+				$wp_rest_auth_cookie = false;
+			}
+
+			$baseline = $this->rest_episode_request( array(), $headers );
+			$this->assertSame( 200, $baseline->get_status(), $label . ' baseline' );
+			$this->assertContains( $episode_id, $this->response_ids( $baseline ), $label . ' baseline episode' );
+
+			$filtered = $this->rest_episode_request(
+				array(
+					'filter' => array(
+						'date_query' => array( array( 'year' => 1999 ) ),
+					),
+				),
+				$headers
+			);
+			$this->assertSame( 200, $filtered->get_status(), $label . ' filtered' );
+			$this->assertSame( $this->response_ids( $baseline ), $this->response_ids( $filtered ), $label . ' episode IDs' );
+			$this->assertSame(
+				$baseline->get_headers()['X-WP-Total'],
+				$filtered->get_headers()['X-WP-Total'],
+				$label . ' total'
+			);
+		} finally {
+			if ( $had_cookie ) {
+				$_COOKIE[ LOGGED_IN_COOKIE ] = $original_cookie;
+			} else {
+				unset( $_COOKIE[ LOGGED_IN_COOKIE ] );
+			}
+
+			if ( $had_http_wp_nonce ) {
+				$_SERVER['HTTP_X_WP_NONCE'] = $original_http_wp_nonce;
+			} else {
+				unset( $_SERVER['HTTP_X_WP_NONCE'] );
+			}
+
+			if ( $had_rest_auth_cookie ) {
+				$wp_rest_auth_cookie = $original_rest_auth_cookie;
+			} else {
+				unset( $GLOBALS['wp_rest_auth_cookie'] );
+			}
+
+			wp_set_current_user( $original_user_id );
+		}
+	}
+
+	public function dateQueryFilterCallersProvider() {
+		return array(
+			'anonymous caller'          => array( 'anonymous', false ),
+			'Contributor with REST nonce' => array( 'contributor', true ),
+		);
+	}
+
+	/**
+	 * Filter date_query is ignored while validated before/after parameters continue to constrain
+	 * the anonymous result set.
+	 */
+	public function testFilterDateQueryIsIgnoredButBeforeAndAfterStillFilter() {
+		$owner_id = self::factory()->user->create( array( 'role' => 'administrator' ) );
+		$old_id   = $this->create_episode(
+			'publish',
+			$owner_id,
+			array(
+				'post_date'     => '2020-01-01 00:00:00',
+				'post_date_gmt' => '2020-01-01 00:00:00',
+			)
+		);
+		$new_id = $this->create_episode(
+			'publish',
+			$owner_id,
+			array(
+				'post_date'     => '2021-01-01 00:00:00',
+				'post_date_gmt' => '2021-01-01 00:00:00',
+			)
+		);
+
+		wp_set_current_user( 0 );
+
+		$before = $this->rest_episode_request(
+			array(
+				'before' => '2020-06-01T00:00:00+00:00',
+				'filter' => array( 'date_query' => '1999' ),
+			)
+		);
+		$this->assertSame( 200, $before->get_status() );
+		$this->assertContains( $old_id, $this->response_ids( $before ) );
+		$this->assertNotContains( $new_id, $this->response_ids( $before ) );
+
+		$after = $this->rest_episode_request( array( 'after' => '2020-06-01T00:00:00+00:00' ) );
+		$this->assertSame( 200, $after->get_status() );
+		$this->assertNotContains( $old_id, $this->response_ids( $after ) );
+		$this->assertContains( $new_id, $this->response_ids( $after ) );
+	}
+
+	/**
+	 * Pagination links retain only the sanitized filter values.
+	 */
+	public function testPaginationLinksUseSanitizedFilter() {
+		$owner_id = self::factory()->user->create( array( 'role' => 'administrator' ) );
+		$this->create_episode( 'publish', $owner_id, array( 'post_title' => 'Pagination filter first' ) );
+		$this->create_episode( 'publish', $owner_id, array( 'post_title' => 'Pagination filter second' ) );
+
+		$response = $this->rest_episode_request(
+			array(
+				'filter' => array(
+					's'              => 'Pagination filter',
+					'orderby'        => 'title',
+					'order'          => 'asc',
+					'posts_per_page' => 1,
+					'paged'          => 1,
+					'post_status'    => 'draft',
+					'post_type'      => 'page',
+					'meta_query'     => array( array( 'key' => '_example_meta', 'value' => 'x' ) ),
+					'date_query'     => array( array( 'year' => 1999 ) ),
+				),
+			)
+		);
+
+		$this->assertSame( 200, $response->get_status() );
+		$headers = $response->get_headers();
+		$this->assertArrayHasKey( 'Link', $headers );
+		$link_header = is_array( $headers['Link'] ) ? implode( ', ', $headers['Link'] ) : $headers['Link'];
+		$this->assertStringContainsString( 'rel="next"', $link_header );
+		preg_match( '/<([^>]+)>;\s*rel="next"/', $link_header, $matches );
+		$this->assertNotEmpty( $matches[1] );
+
+		$query = array();
+		wp_parse_str( (string) wp_parse_url( html_entity_decode( $matches[1] ), PHP_URL_QUERY ), $query );
+		$this->assertSame( 'Pagination filter', $query['filter']['s'] );
+		$this->assertSame( 'title', $query['filter']['orderby'] );
+		$this->assertSame( 'asc', $query['filter']['order'] );
+		$this->assertSame( '1', $query['per_page'] );
+		$this->assertArrayNotHasKey( 'posts_per_page', $query['filter'] );
+		$this->assertArrayNotHasKey( 'paged', $query['filter'] );
+		$this->assertArrayNotHasKey( 'post_status', $query['filter'] );
+		$this->assertArrayNotHasKey( 'post_type', $query['filter'] );
+		$this->assertArrayNotHasKey( 'meta_query', $query['filter'] );
+		$this->assertArrayNotHasKey( 'date_query', $query['filter'] );
+
+		foreach (
+			array(
+				'disallowed' => array( 'post_status' => 'draft' ),
+				'scalar'     => 'abc',
+			) as $label => $filter
+		) {
+			$response = $this->rest_episode_request(
+				array(
+					'per_page' => 1,
+					'filter'   => $filter,
+				)
+			);
+			$this->assertSame( 200, $response->get_status(), $label );
+
+			$headers = $response->get_headers();
+			$this->assertArrayHasKey( 'Link', $headers, $label );
+			$link_header = is_array( $headers['Link'] ) ? implode( ', ', $headers['Link'] ) : $headers['Link'];
+			preg_match( '/<([^>]+)>;\s*rel="next"/', $link_header, $matches );
+			$this->assertNotEmpty( $matches[1], $label );
+
+			$query = array();
+			wp_parse_str( (string) wp_parse_url( html_entity_decode( $matches[1] ), PHP_URL_QUERY ), $query );
+			$this->assertArrayNotHasKey( 'filter', $query, $label );
+		}
+	}
+
+	/**
+	 * A contributor's non-public status search counts no episodes owned by another author.
+	 *
+	 * @dataProvider contributorNonPublicStatusProvider
+	 */
+	public function testContributorStatusSearchExcludesAnotherAuthorsEpisodes( $status ) {
+		$original_user_id = get_current_user_id();
+		$contributor_id   = self::factory()->user->create( array( 'role' => 'contributor' ) );
+		$other_id        = self::factory()->user->create( array( 'role' => 'author' ) );
+		$contributor     = new \WP_User( $contributor_id );
+		$contributor->add_cap( 'edit_podcasts' );
+
+		try {
+			update_option( 'ss_podcasting_use_post_types', array( 'post' ) );
+			$this->create_episode(
+				$status,
+				$other_id,
+				array(
+					'post_type'  => 'post',
+					'post_title' => 'Status match post',
+				)
+			);
+			$this->create_episode( $status, $other_id, array( 'post_title' => 'Status match podcast' ) );
+
+			wp_set_current_user( $contributor_id );
+			$response = $this->with_fresh_rest_server(
+				function () use ( $status ) {
+					return $this->rest_episode_request(
+						array(
+							'status'   => $status,
+							'search'   => 'Status match',
+							'per_page' => 10,
+						)
+					);
+				}
+			);
+		} finally {
+			$contributor->remove_cap( 'edit_podcasts' );
+			wp_set_current_user( $original_user_id );
+		}
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertSame( array(), $this->response_ids( $response ) );
+		$this->assertSame( 0, (int) $response->get_headers()['X-WP-Total'] );
+		$this->assertSame( 0, (int) $response->get_headers()['X-WP-TotalPages'] );
+	}
+
+	public function contributorNonPublicStatusProvider() {
+		return array(
+			'private status' => array( 'private' ),
+			'draft status'   => array( 'draft' ),
+		);
+	}
+
+	/** A user with full access to one episode type receives its posts and only their own posts from another type. */
+	public function testMixedPostTypeAccessTotalsMatchReadableEpisodes() {
+		$original_user_id = get_current_user_id();
+		$contributor_id   = self::factory()->user->create( array( 'role' => 'contributor' ) );
+		$other_id         = self::factory()->user->create( array( 'role' => 'author' ) );
+		$contributor      = new \WP_User( $contributor_id );
+		$podcast_type     = get_post_type_object( SSP_CPT_PODCAST );
+		$read_podcast_cap = $podcast_type->cap->read_post;
+		$contributor->add_cap( 'edit_podcasts' );
+		$contributor->add_cap( $read_podcast_cap );
+
+		try {
+			update_option( 'ss_podcasting_use_post_types', array( 'post' ) );
+			$own_post_id = $this->create_episode( 'private', $contributor_id, array( 'post_type' => 'post' ) );
+			$this->create_episode( 'private', $other_id, array( 'post_type' => 'post' ) );
+			$podcast_id = $this->create_episode( 'private', $other_id );
+
+			wp_set_current_user( $contributor_id );
+			$response = $this->with_fresh_rest_server(
+				function () {
+					return $this->rest_episode_request( array( 'status' => 'private', 'per_page' => 10 ) );
+				}
+			);
+		} finally {
+			$contributor->remove_cap( 'edit_podcasts' );
+			$contributor->remove_cap( $read_podcast_cap );
+			wp_set_current_user( $original_user_id );
+		}
+
+		$ids = $this->response_ids( $response );
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertCount( 2, $ids );
+		$this->assertContains( $own_post_id, $ids );
+		$this->assertContains( $podcast_id, $ids );
+		$this->assertSame( 2, (int) $response->get_headers()['X-WP-Total'] );
+		$this->assertSame( 1, (int) $response->get_headers()['X-WP-TotalPages'] );
+	}
+
+	/**
+	 * A contributor's non-public status total matches the readable episodes owned by that user.
+	 *
+	 * @dataProvider contributorNonPublicStatusProvider
+	 */
+	public function testContributorStatusTotalsIncludeOwnPostOnly( $status ) {
+		$original_user_id = get_current_user_id();
+		$contributor_id   = self::factory()->user->create( array( 'role' => 'contributor' ) );
+		$other_id        = self::factory()->user->create( array( 'role' => 'author' ) );
+		$contributor     = new \WP_User( $contributor_id );
+		$contributor->add_cap( 'edit_podcasts' );
+
+		try {
+			update_option( 'ss_podcasting_use_post_types', array( 'post' ) );
+			$own_id = $this->create_episode(
+				$status,
+				$contributor_id,
+				array(
+					'post_type'  => 'post',
+					'post_title' => 'Own status match',
+				)
+			);
+			$this->create_episode(
+				$status,
+				$other_id,
+				array(
+					'post_type'  => 'post',
+					'post_title' => 'Own status match other post',
+				)
+			);
+			$own_podcast_id = $this->create_episode( $status, $contributor_id, array( 'post_title' => 'Own status match podcast' ) );
+			$this->create_episode( $status, $other_id, array( 'post_title' => 'Own status match other podcast' ) );
+
+			wp_set_current_user( $contributor_id );
+			$response = $this->with_fresh_rest_server(
+				function () use ( $status ) {
+					return $this->rest_episode_request(
+						array(
+							'status'   => $status,
+							'search'   => 'Own status match',
+							'per_page' => 10,
+						)
+					);
+				}
+			);
+		} finally {
+			$contributor->remove_cap( 'edit_podcasts' );
+			wp_set_current_user( $original_user_id );
+		}
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertSame( array( $own_id ), $this->response_ids( $response ) );
+		$this->assertNotContains( $own_podcast_id, $this->response_ids( $response ) );
+		$this->assertSame( 1, (int) $response->get_headers()['X-WP-Total'] );
+		$this->assertSame( 1, (int) $response->get_headers()['X-WP-TotalPages'] );
+	}
+
+	/** A contributor's any-status collection includes public episodes and that user's unpublished post. */
+	public function testContributorAnyStatusTotalsIncludeReadableEpisodes() {
+		$original_user_id = get_current_user_id();
+		$contributor_id   = self::factory()->user->create( array( 'role' => 'contributor' ) );
+		$other_id        = self::factory()->user->create( array( 'role' => 'author' ) );
+		$contributor     = new \WP_User( $contributor_id );
+		$contributor->add_cap( 'edit_podcasts' );
+
+		try {
+			update_option( 'ss_podcasting_use_post_types', array( 'post' ) );
+			$own_draft_id = $this->create_episode( 'draft', $contributor_id, array( 'post_type' => 'post' ) );
+			$other_private_id = $this->create_episode( 'private', $other_id, array( 'post_type' => 'post' ) );
+			$other_draft_id = $this->create_episode( 'draft', $other_id, array( 'post_title' => 'Other draft podcast' ) );
+			$published_ids = array(
+				$this->create_episode( 'publish', $contributor_id, array( 'post_type' => 'post' ) ),
+				$this->create_episode( 'publish', $other_id, array( 'post_type' => 'post' ) ),
+				$this->create_episode( 'publish', $other_id ),
+			);
+
+			wp_set_current_user( $contributor_id );
+			$response = $this->with_fresh_rest_server(
+				function () {
+					return $this->rest_episode_request( array( 'status' => 'any', 'per_page' => 10 ) );
+				}
+			);
+		} finally {
+			$contributor->remove_cap( 'edit_podcasts' );
+			wp_set_current_user( $original_user_id );
+		}
+
+		$ids = $this->response_ids( $response );
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertCount( 1 + count( $published_ids ), $ids );
+		$this->assertContains( $own_draft_id, $ids );
+		foreach ( $published_ids as $published_id ) {
+			$this->assertContains( $published_id, $ids );
+		}
+		$this->assertNotContains( $other_private_id, $ids );
+		$this->assertNotContains( $other_draft_id, $ids );
+		$this->assertSame( 1 + count( $published_ids ), (int) $response->get_headers()['X-WP-Total'] );
+		$this->assertSame( 1, (int) $response->get_headers()['X-WP-TotalPages'] );
+	}
+
+	/**
+	 * An editor's status collections return and count every episode in both enabled post types.
+	 *
+	 * @dataProvider episodeStatusCollectionProvider
+	 */
+	public function testEditorStatusTotalsIncludeEpisodesFromBothAuthors( $status ) {
+		$original_user_id = get_current_user_id();
+		$editor_id       = self::factory()->user->create( array( 'role' => 'editor' ) );
+		$owner_id        = self::factory()->user->create( array( 'role' => 'author' ) );
+		$other_id        = self::factory()->user->create( array( 'role' => 'author' ) );
+		$private_ids     = array();
+		$draft_ids       = array();
+		$published_ids   = array();
+
+		try {
+			update_option( 'ss_podcasting_use_post_types', array( 'post' ) );
+			foreach ( array( $owner_id, $other_id ) as $author_id ) {
+				$private_ids[]   = $this->create_episode( 'private', $author_id, array( 'post_type' => 'post' ) );
+				$private_ids[]   = $this->create_episode( 'private', $author_id );
+				$draft_ids[]     = $this->create_episode( 'draft', $author_id, array( 'post_type' => 'post' ) );
+				$draft_ids[]     = $this->create_episode( 'draft', $author_id );
+				$published_ids[] = $this->create_episode( 'publish', $author_id, array( 'post_type' => 'post' ) );
+				$published_ids[] = $this->create_episode( 'publish', $author_id );
+			}
+
+			wp_set_current_user( $editor_id );
+			$response = $this->with_fresh_rest_server(
+				function () use ( $status ) {
+					return $this->rest_episode_request( array( 'status' => $status, 'per_page' => 100 ) );
+				}
+			);
+		} finally {
+			wp_set_current_user( $original_user_id );
+		}
+
+		$expected = 'private' === $status ? $private_ids : ( 'draft' === $status ? $draft_ids : array_merge( $private_ids, $draft_ids, $published_ids ) );
+		$ids      = $this->response_ids( $response );
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertCount( count( $expected ), $ids );
+		foreach ( $expected as $expected_id ) {
+			$this->assertContains( $expected_id, $ids );
+		}
+		$this->assertSame( count( $expected ), (int) $response->get_headers()['X-WP-Total'] );
+		$this->assertSame( 1, (int) $response->get_headers()['X-WP-TotalPages'] );
+	}
+
+	public function episodeStatusCollectionProvider() {
+		return array(
+			'private status' => array( 'private' ),
+			'draft status'   => array( 'draft' ),
+			'any status'     => array( 'any' ),
+		);
+	}
+
+	/** A non-public registered status total includes only the current author's readable posts. */
+	public function testCustomStatusTotalsIncludeOwnPostOnly() {
+		$original_user_id = get_current_user_id();
+		$contributor_id   = self::factory()->user->create( array( 'role' => 'contributor' ) );
+		$other_id        = self::factory()->user->create( array( 'role' => 'author' ) );
+		$contributor     = new \WP_User( $contributor_id );
+		$contributor->add_cap( 'edit_podcasts' );
+		$status = 'episode_review';
+
+		try {
+			register_post_status(
+				$status,
+				array(
+					'label' => 'Episode review',
+					'public' => false,
+				)
+			);
+			update_option( 'ss_podcasting_use_post_types', array( 'post' ) );
+			$this->create_episode( $status, $other_id, array( 'post_type' => 'post' ) );
+
+			wp_set_current_user( $contributor_id );
+			$response = $this->with_fresh_rest_server(
+				function () use ( $status ) {
+					return $this->rest_episode_request( array( 'status' => $status, 'per_page' => 10 ) );
+				}
+			);
+		} finally {
+			unset( $GLOBALS['wp_post_statuses'][ $status ] );
+			$contributor->remove_cap( 'edit_podcasts' );
+			wp_set_current_user( $original_user_id );
+		}
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertSame( array(), $this->response_ids( $response ) );
+		$this->assertSame( 0, (int) $response->get_headers()['X-WP-Total'] );
+		$this->assertSame( 0, (int) $response->get_headers()['X-WP-TotalPages'] );
+	}
+
+	/** An out-of-bounds page reports the total of readable episodes, not an empty page total. */
+	public function testOutOfBoundsPageReportsReadableEpisodeTotal() {
+		$original_user_id = get_current_user_id();
+		$contributor_id   = self::factory()->user->create( array( 'role' => 'contributor' ) );
+		$other_id        = self::factory()->user->create( array( 'role' => 'author' ) );
+		$contributor     = new \WP_User( $contributor_id );
+		$contributor->add_cap( 'edit_podcasts' );
+
+		try {
+			update_option( 'ss_podcasting_use_post_types', array( 'post' ) );
+			$own_id = $this->create_episode( 'private', $contributor_id, array( 'post_type' => 'post' ) );
+			$this->create_episode( 'private', $other_id, array( 'post_type' => 'post' ) );
+
+			wp_set_current_user( $contributor_id );
+			$response = $this->with_fresh_rest_server(
+				function () {
+					return $this->rest_episode_request(
+						array(
+							'status'   => 'private',
+							'per_page' => 1,
+							'page'     => 2,
+						)
+					);
+				}
+			);
+		} finally {
+			$contributor->remove_cap( 'edit_podcasts' );
+			wp_set_current_user( $original_user_id );
+		}
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertSame( array(), $this->response_ids( $response ) );
+		$this->assertSame( 1, (int) $response->get_headers()['X-WP-Total'] );
+		$this->assertSame( 1, (int) $response->get_headers()['X-WP-TotalPages'] );
+	}
+
+	/** An edit-context draft total stays author-scoped, while published rows require edit rights. */
+	public function testContributorEditContextTotalsMatchEditableEpisodes() {
+		$original_user_id = get_current_user_id();
+		$contributor_id   = self::factory()->user->create( array( 'role' => 'contributor' ) );
+		$other_id        = self::factory()->user->create( array( 'role' => 'author' ) );
+		$contributor     = new \WP_User( $contributor_id );
+		$contributor->add_cap( 'edit_podcasts' );
+
+		try {
+			update_option( 'ss_podcasting_use_post_types', array( 'post' ) );
+			$own_draft_id   = $this->create_episode( 'draft', $contributor_id, array( 'post_type' => 'post' ) );
+			$other_draft_id = $this->create_episode( 'draft', $other_id, array( 'post_type' => 'post' ) );
+			foreach ( array( $contributor_id, $other_id ) as $author_id ) {
+				$this->create_episode( 'publish', $author_id, array( 'post_type' => 'post' ) );
+				$this->create_episode( 'publish', $author_id );
+			}
+
+			wp_set_current_user( $contributor_id );
+			$responses = $this->with_fresh_rest_server(
+				function () {
+					return array(
+						'draft'          => $this->rest_episode_request( array( 'context' => 'edit', 'status' => 'draft' ) ),
+						'published_edit' => $this->rest_episode_request( array( 'context' => 'edit', 'per_page' => 10 ) ),
+					);
+				}
+			);
+		} finally {
+			$contributor->remove_cap( 'edit_podcasts' );
+			wp_set_current_user( $original_user_id );
+		}
+
+		$this->assertSame( 200, $responses['draft']->get_status() );
+		$this->assertSame( array( $own_draft_id ), $this->response_ids( $responses['draft'] ) );
+		$this->assertNotContains( $other_draft_id, $this->response_ids( $responses['draft'] ) );
+		$this->assertSame( 1, (int) $responses['draft']->get_headers()['X-WP-Total'] );
+		$this->assertSame( 1, (int) $responses['draft']->get_headers()['X-WP-TotalPages'] );
+		$this->assertSame( array(), $this->response_ids( $responses['published_edit'] ) );
+		$this->assertSame( 0, (int) $responses['published_edit']->get_headers()['X-WP-Total'] );
+	}
+
+	/** An author receives only their editable published post in edit context. */
+	public function testAuthorEditContextIncludesOnlyEditablePublishedPosts() {
+		$original_user_id = get_current_user_id();
+		$author_id        = self::factory()->user->create( array( 'role' => 'author' ) );
+		$other_id         = self::factory()->user->create( array( 'role' => 'author' ) );
+		$author           = new \WP_User( $author_id );
+		$author->add_cap( 'edit_podcasts' );
+
+		try {
+			update_option( 'ss_podcasting_use_post_types', array( 'post' ) );
+			$this->create_episode(
+				'publish',
+				$other_id,
+				array(
+					'post_type'     => 'post',
+					'post_date'     => '2022-01-01 00:00:00',
+					'post_date_gmt' => '2022-01-01 00:00:00',
+				)
+			);
+			$own_id = $this->create_episode(
+				'publish',
+				$author_id,
+				array(
+					'post_type'     => 'post',
+					'post_date'     => '2021-01-01 00:00:00',
+					'post_date_gmt' => '2021-01-01 00:00:00',
+				)
+			);
+
+			wp_set_current_user( $author_id );
+			$response = $this->with_fresh_rest_server(
+				function () {
+					return $this->rest_episode_request( array( 'context' => 'edit', 'per_page' => 1 ) );
+				}
+			);
+		} finally {
+			$author->remove_cap( 'edit_podcasts' );
+			wp_set_current_user( $original_user_id );
+		}
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertSame( array( $own_id ), $this->response_ids( $response ) );
+		$this->assertSame( 1, (int) $response->get_headers()['X-WP-Total'] );
+	}
+
+	/** An editor receives published posts from both authors in edit context. */
+	public function testEditorEditContextIncludesPublishedPostsFromBothAuthors() {
+		$original_user_id = get_current_user_id();
+		$editor_id        = self::factory()->user->create( array( 'role' => 'editor' ) );
+		$first_author_id  = self::factory()->user->create( array( 'role' => 'author' ) );
+		$second_author_id = self::factory()->user->create( array( 'role' => 'author' ) );
+
+		try {
+			update_option( 'ss_podcasting_use_post_types', array( 'post' ) );
+			$first_id = $this->create_episode( 'publish', $first_author_id, array( 'post_type' => 'post' ) );
+			$second_id = $this->create_episode( 'publish', $second_author_id, array( 'post_type' => 'post' ) );
+
+			wp_set_current_user( $editor_id );
+			$response = $this->with_fresh_rest_server(
+				function () {
+					return $this->rest_episode_request( array( 'context' => 'edit', 'per_page' => 10 ) );
+				}
+			);
+		} finally {
+			wp_set_current_user( $original_user_id );
+		}
+
+		$ids = $this->response_ids( $response );
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertCount( 2, $ids );
+		$this->assertContains( $first_id, $ids );
+		$this->assertContains( $second_id, $ids );
+		$this->assertSame( 2, (int) $response->get_headers()['X-WP-Total'] );
+	}
+
+	/** A private post collection uses read permissions in view context and edit permissions in edit context. */
+	public function testPrivatePostTotalsFollowCollectionContext() {
+		$original_user_id = get_current_user_id();
+		$reader_id        = self::factory()->user->create( array( 'role' => 'contributor' ) );
+		$author_id        = self::factory()->user->create( array( 'role' => 'author' ) );
+		$reader           = new \WP_User( $reader_id );
+		$reader->add_cap( 'edit_podcasts' );
+		$reader->add_cap( 'read_private_posts' );
+
+		try {
+			update_option( 'ss_podcasting_use_post_types', array( 'post' ) );
+			$private_id = $this->create_episode(
+				'private',
+				$author_id,
+				array(
+					'post_type'  => 'post',
+					'post_title' => 'Context private post',
+				)
+			);
+
+			wp_set_current_user( $reader_id );
+			$responses = $this->with_fresh_rest_server(
+				function () {
+					return array(
+						'view' => $this->rest_episode_request(
+							array(
+								'status'   => 'private',
+								'search'   => 'Context private post',
+								'per_page' => 10,
+							)
+						),
+						'edit' => $this->rest_episode_request(
+							array(
+								'context'  => 'edit',
+								'status'   => 'private',
+								'search'   => 'Context private post',
+								'per_page' => 10,
+							)
+						),
+					);
+				}
+			);
+		} finally {
+			$reader->remove_cap( 'edit_podcasts' );
+			$reader->remove_cap( 'read_private_posts' );
+			wp_set_current_user( $original_user_id );
+		}
+
+		$this->assertSame( 200, $responses['view']->get_status() );
+		$this->assertSame( array( $private_id ), $this->response_ids( $responses['view'] ) );
+		$this->assertSame( 1, (int) $responses['view']->get_headers()['X-WP-Total'] );
+		$this->assertSame( 200, $responses['edit']->get_status() );
+		$this->assertSame( array(), $this->response_ids( $responses['edit'] ) );
+		$this->assertSame( 0, (int) $responses['edit']->get_headers()['X-WP-Total'] );
+	}
+
+	/** A scheduled post is returned only to users with the required other-author rights. */
+	public function testScheduledPostTotalsFollowOtherAuthorRights() {
+		$original_user_id = get_current_user_id();
+		$contributor_id   = self::factory()->user->create( array( 'role' => 'contributor' ) );
+		$editor_id        = self::factory()->user->create( array( 'role' => 'editor' ) );
+		$author_id        = self::factory()->user->create( array( 'role' => 'author' ) );
+		$contributor      = new \WP_User( $contributor_id );
+		$contributor->add_cap( 'edit_podcasts' );
+
+		try {
+			update_option( 'ss_podcasting_use_post_types', array( 'post' ) );
+			$future_id = $this->create_episode(
+				'future',
+				$author_id,
+				array(
+					'post_type'     => 'post',
+					'post_title'    => 'Scheduled post',
+					'post_date'     => '2035-01-01 00:00:00',
+					'post_date_gmt' => '2035-01-01 00:00:00',
+				)
+			);
+
+			wp_set_current_user( $contributor_id );
+			$contributor_response = $this->with_fresh_rest_server(
+				function () {
+					return $this->rest_episode_request(
+						array(
+							'status'   => 'future',
+							'search'   => 'Scheduled post',
+							'per_page' => 10,
+						)
+					);
+				}
+			);
+
+			wp_set_current_user( $editor_id );
+			$editor_response = $this->with_fresh_rest_server(
+				function () {
+					return $this->rest_episode_request(
+						array(
+							'status'   => 'future',
+							'search'   => 'Scheduled post',
+							'per_page' => 10,
+						)
+					);
+				}
+			);
+		} finally {
+			$contributor->remove_cap( 'edit_podcasts' );
+			wp_set_current_user( $original_user_id );
+		}
+
+		$this->assertSame( 200, $contributor_response->get_status() );
+		$this->assertSame( array(), $this->response_ids( $contributor_response ) );
+		$this->assertSame( 0, (int) $contributor_response->get_headers()['X-WP-Total'] );
+		$this->assertSame( 200, $editor_response->get_status() );
+		$this->assertSame( array( $future_id ), $this->response_ids( $editor_response ) );
+		$this->assertSame( 1, (int) $editor_response->get_headers()['X-WP-Total'] );
+	}
+
+	/** A visibility condition for the endpoint does not change a separate private-post query. */
+	public function testEndpointVisibilityConditionDoesNotAffectSeparateQueries() {
+		$original_user_id = get_current_user_id();
+		$contributor_id   = self::factory()->user->create( array( 'role' => 'contributor' ) );
+		$other_id        = self::factory()->user->create( array( 'role' => 'author' ) );
+		$contributor     = new \WP_User( $contributor_id );
+		$contributor->add_cap( 'edit_podcasts' );
+		$during_ids    = array();
+		$running_query = false;
+		$observer      = function ( $query ) use ( &$during_ids, &$running_query ) {
+			$post_types = (array) $query->get( 'post_type' );
+			if (
+				$running_query
+				|| ! in_array( 'private', (array) $query->get( 'post_status' ), true )
+				|| ! in_array( 'post', $post_types, true )
+				|| ! in_array( SSP_CPT_PODCAST, $post_types, true )
+			) {
+				return;
+			}
+
+			$running_query  = true;
+			$separate_query = new \WP_Query(
+				array(
+					'post_type'      => array( 'post', SSP_CPT_PODCAST ),
+					'post_status'    => 'private',
+					'posts_per_page' => -1,
+					'fields'         => 'ids',
+				)
+			);
+			$during_ids    = array_map( 'intval', (array) $separate_query->posts );
+			$running_query = false;
+		};
+
+		try {
+			update_option( 'ss_podcasting_use_post_types', array( 'post' ) );
+			$own_id = $this->create_episode( 'private', $contributor_id, array( 'post_type' => 'post' ) );
+			$other_post_id = $this->create_episode( 'private', $other_id, array( 'post_type' => 'post' ) );
+			$other_podcast_id = $this->create_episode( 'private', $other_id );
+
+			wp_set_current_user( $contributor_id );
+			add_action( 'pre_get_posts', $observer );
+			try {
+				$response = $this->with_fresh_rest_server(
+					function () {
+						return $this->rest_episode_request( array( 'status' => 'private', 'per_page' => 10 ) );
+					}
+				);
+			} finally {
+				remove_action( 'pre_get_posts', $observer );
+			}
+
+		} finally {
+			remove_action( 'pre_get_posts', $observer );
+			$contributor->remove_cap( 'edit_podcasts' );
+			wp_set_current_user( $original_user_id );
+		}
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertContains( $own_id, $this->response_ids( $response ) );
+		$this->assertNotContains( $other_post_id, $this->response_ids( $response ) );
+		$this->assertNotContains( $other_podcast_id, $this->response_ids( $response ) );
+		$this->assertContains( $other_post_id, $during_ids );
+		$this->assertContains( $other_podcast_id, $during_ids );
+	}
+
+	/**
+	 * The next link keeps each collection route and dispatches the following page.
+	 *
+	 * @dataProvider paginationRouteProvider
+	 */
+	public function testPaginationNextLinkDispatchesTheFollowingRoutePage( $route_type ) {
+		$oldest_id = $this->create_episode(
+			'publish',
+			0,
+			array(
+				'post_date'     => '2020-01-01 00:00:00',
+				'post_date_gmt' => '2020-01-01 00:00:00',
+			)
+		);
+		$middle_id = $this->create_episode(
+			'publish',
+			0,
+			array(
+				'post_date'     => '2021-01-01 00:00:00',
+				'post_date_gmt' => '2021-01-01 00:00:00',
+			)
+		);
+		$newest_id = $this->create_episode(
+			'publish',
+			0,
+			array(
+				'post_date'     => '2022-01-01 00:00:00',
+				'post_date_gmt' => '2022-01-01 00:00:00',
+			)
+		);
+		$route    = '/ssp/v1/episodes';
+		$other_id = 0;
+
+		if ( 'series' === $route_type ) {
+			$series = wp_insert_term( 'Pagination target', ssp_series_taxonomy(), array( 'slug' => 'pagination-target' ) );
+			$other_series = wp_insert_term( 'Pagination other', ssp_series_taxonomy(), array( 'slug' => 'pagination-other' ) );
+			$this->assertIsArray( $series );
+			$this->assertIsArray( $other_series );
+			wp_set_object_terms( $oldest_id, array( $series['term_id'] ), ssp_series_taxonomy() );
+			wp_set_object_terms( $middle_id, array( $series['term_id'] ), ssp_series_taxonomy() );
+			wp_set_object_terms( $newest_id, array( $series['term_id'] ), ssp_series_taxonomy() );
+			$other_id = $this->create_episode(
+				'publish',
+				0,
+				array(
+					'post_date'     => '2023-01-01 00:00:00',
+					'post_date_gmt' => '2023-01-01 00:00:00',
+				)
+			);
+			wp_set_object_terms( $other_id, array( $other_series['term_id'] ), ssp_series_taxonomy() );
+			$route = '/ssp/v1/podcasts/' . $series['term_id'] . '/episodes';
+		}
+
+		$response = $this->with_fresh_rest_server(
+			function () use ( $route ) {
+				$first_response = $this->rest_episode_request( array( 'per_page' => 2, 'page' => 1 ), array(), $route );
+				$next_url      = $this->get_link_url( $first_response, 'next' );
+				$this->assertNotEmpty( $next_url );
+				$path = wp_parse_url( $next_url, PHP_URL_PATH );
+				$this->assertSame( false, strpos( (string) $path, '//' ), $next_url );
+				$next_request = \WP_REST_Request::from_url( $next_url );
+				$next_response = rest_do_request( $next_request );
+
+				return array( $first_response, $next_response );
+			}
+		);
+
+		$this->assertSame( 200, $response[0]->get_status() );
+		$this->assertSame( 200, $response[1]->get_status() );
+		$this->assertSame( array( $oldest_id ), $this->response_ids( $response[1] ) );
+		if ( 'series' === $route_type ) {
+			$this->assertNotContains( $other_id, $this->response_ids( $response[1] ) );
+		}
+		$this->assertNotContains( $middle_id, $this->response_ids( $response[1] ) );
+		$this->assertNotContains( $newest_id, $this->response_ids( $response[1] ) );
+	}
+
+	public function paginationRouteProvider() {
+		return array(
+			'all episodes route'    => array( 'all' ),
+			'podcast episodes route' => array( 'series' ),
+		);
+	}
+
+	/** A search containing an ampersand survives the next link and keeps the same result set. */
+	public function testSearchValueWithAmpersandSurvivesPaginationLink() {
+		kses_remove_filters();
+		try {
+			$first_id = $this->create_episode(
+				'publish',
+				0,
+				array(
+					'post_title'    => 'R&B Alpha',
+					'post_date'     => '2020-01-01 00:00:00',
+					'post_date_gmt' => '2020-01-01 00:00:00',
+				)
+			);
+			$second_id = $this->create_episode(
+				'publish',
+				0,
+				array(
+					'post_title'    => 'R&B Beta',
+					'post_date'     => '2021-01-01 00:00:00',
+					'post_date_gmt' => '2021-01-01 00:00:00',
+				)
+			);
+			$this->create_episode( 'publish', 0, array( 'post_title' => 'Different title' ) );
+		} finally {
+			kses_init();
+		}
+
+		$response = $this->with_fresh_rest_server(
+			function () {
+				$first_response = $this->rest_episode_request(
+					array(
+						'search'   => 'R&B',
+						'orderby'  => 'title',
+						'order'    => 'asc',
+						'per_page' => 1,
+						'page'     => 1,
+					)
+				);
+				$next_url = $this->get_link_url( $first_response, 'next' );
+				$this->assertNotEmpty( $next_url );
+				$query = array();
+				wp_parse_str( (string) wp_parse_url( html_entity_decode( $next_url ), PHP_URL_QUERY ), $query );
+				$this->assertSame( 'R&B', $query['search'] );
+				$next_response = rest_do_request( \WP_REST_Request::from_url( $next_url ) );
+
+				return array( $first_response, $next_response );
+			}
+		);
+
+		$this->assertSame( 200, $response[0]->get_status() );
+		$this->assertSame( 200, $response[1]->get_status() );
+		$this->assertSame( array( $first_id ), $this->response_ids( $response[0] ) );
+		$this->assertSame( array( $second_id ), $this->response_ids( $response[1] ) );
+	}
+
+
+	/**
+	 * Offset requests do not emit page links.
+	 *
+	 * @dataProvider offsetPaginationProvider
+	 */
+	public function testOffsetRequestsDoNotProvidePaginationLinks( $params ) {
+		$this->create_episode( 'publish', 0 );
+		$this->create_episode( 'publish', 0 );
+		$this->create_episode( 'publish', 0 );
+
+		$response = $this->with_fresh_rest_server(
+			function () use ( $params ) {
+				return $this->rest_episode_request( $params );
+			}
+		);
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertArrayNotHasKey( 'Link', $response->get_headers() );
+	}
+
+	public function offsetPaginationProvider() {
+		return array(
+			'top-level offset' => array( array( 'offset' => 1, 'per_page' => 1, 'page' => 2 ) ),
+			'zero offset'     => array( array( 'offset' => 0, 'per_page' => 1, 'page' => 2 ) ),
+			'filter offset'   => array( array( 'filter' => array( 'offset' => 0 ), 'per_page' => 1, 'page' => 2 ) ),
+		);
+	}
+
+	/**
+	 * An offset after all matching episodes keeps their total.
+	 *
+	 * @dataProvider exhaustedOffsetProvider
+	 */
+	public function testExhaustedOffsetReportsMatchingEpisodeTotals( $params ) {
+		$this->create_episode( 'publish', 0 );
+		$this->create_episode( 'publish', 0 );
+
+		$response = $this->with_fresh_rest_server(
+			function () use ( $params ) {
+				return $this->rest_episode_request( $params );
+			}
+		);
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertSame( array(), $this->response_ids( $response ) );
+		$this->assertSame( 2, (int) $response->get_headers()['X-WP-Total'] );
+		$this->assertSame( 2, (int) $response->get_headers()['X-WP-TotalPages'] );
+	}
+
+	/** Provides top-level and filter offsets after the matching episodes. */
+	public function exhaustedOffsetProvider() {
+		return array(
+			'top-level offset' => array( array( 'offset' => 2, 'per_page' => 1 ) ),
+			'filter offset'   => array( array( 'filter' => array( 'offset' => 2 ), 'per_page' => 1 ) ),
+		);
+	}
+
+	/** An empty page 2 does not receive a previous-page link when the collection is empty. */
+	public function testEmptyPageTwoDoesNotProvidePreviousLink() {
+		$this->create_episode( 'publish', 0, array( 'post_title' => 'Existing episode' ) );
+
+		$response = $this->with_fresh_rest_server(
+			function () {
+				return $this->rest_episode_request(
+					array(
+						'search'   => 'No matching episode',
+						'per_page' => 1,
+						'page'     => 2,
+					)
+				);
+			}
+		);
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertSame( 0, (int) $response->get_headers()['X-WP-Total'] );
+		$this->assertSame( 0, (int) $response->get_headers()['X-WP-TotalPages'] );
+		$this->assertNull( $this->get_link_url( $response, 'prev' ) );
+	}
+
+	/**
+	 * Filter and top-level orderby values produce their literal expected order.
+	 *
+	 * @dataProvider episodeOrderbyProvider
+	 */
+	public function testEpisodeOrderbyValuesProduceExpectedOrder( $use_filter, $orderby ) {
+		$first_id = $this->create_episode(
+			'publish',
+			0,
+			array(
+				'post_name'     => 'zulu-episode',
+				'post_date'     => '2022-01-01 00:00:00',
+				'post_date_gmt' => '2022-01-01 00:00:00',
+			)
+		);
+		$second_id = $this->create_episode(
+			'publish',
+			0,
+			array(
+				'post_name'     => 'alpha-episode',
+				'post_date'     => '2020-01-01 00:00:00',
+				'post_date_gmt' => '2020-01-01 00:00:00',
+			)
+		);
+		$third_id = $this->create_episode(
+			'publish',
+			0,
+			array(
+				'post_name'     => 'mike-episode',
+				'post_date'     => '2021-01-01 00:00:00',
+				'post_date_gmt' => '2021-01-01 00:00:00',
+			)
+		);
+		$include = array( $second_id, $first_id, $third_id );
+		$expected = array(
+			'id'      => array( $first_id, $second_id, $third_id ),
+			'slug'    => array( $second_id, $third_id, $first_id ),
+			'include' => $include,
+		);
+		$params = array( 'order' => 'asc', 'include' => $include );
+		if ( $use_filter ) {
+			$params['filter'] = array( 'orderby' => $orderby );
+		} else {
+			$params['orderby'] = $orderby;
+		}
+
+		$response = $this->with_fresh_rest_server(
+			function () use ( $params ) {
+				return $this->rest_episode_request( $params );
+			}
+		);
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertSame( $expected[ $orderby ], $this->response_ids( $response ) );
+	}
+
+	public function episodeOrderbyProvider() {
+		return array(
+			'filter id'      => array( true, 'id' ),
+			'filter slug'    => array( true, 'slug' ),
+			'filter include' => array( true, 'include' ),
+			'top-level id'   => array( false, 'id' ),
+			'top-level slug' => array( false, 'slug' ),
+			'top-level include' => array( false, 'include' ),
+		);
+	}
+
+	/** A filter title order takes precedence over a different top-level orderby value. */
+	public function testFilterTitleOrderTakesPrecedenceOverTopLevelIdOrder() {
+		$first_id = $this->create_episode( 'publish', 0, array( 'post_title' => 'Zulu title' ) );
+		$second_id = $this->create_episode( 'publish', 0, array( 'post_title' => 'Alpha title' ) );
+		$third_id = $this->create_episode( 'publish', 0, array( 'post_title' => 'Middle title' ) );
+
+		$response = $this->with_fresh_rest_server(
+			function () {
+				return $this->rest_episode_request(
+					array(
+						'orderby' => 'id',
+						'order'   => 'asc',
+						'filter'  => array(
+							'orderby' => 'title',
+							'order'   => 'asc',
+						),
+					)
+				);
+			}
+		);
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertSame( array( $second_id, $third_id, $first_id ), $this->response_ids( $response ) );
+	}
+
+	private function rest_episode_request( $params = array(), $headers = array(), $route = '/ssp/v1/episodes' ) {
+		rest_get_server();
+		$request = new \WP_REST_Request( 'GET', $route );
+		$request->set_query_params( array_merge( array( 'per_page' => 10, 'page' => 1 ), $params ) );
+
+		foreach ( $headers as $key => $value ) {
+			$request->set_header( $key, $value );
+		}
+
+		return rest_do_request( $request );
+	}
+
+	private function with_fresh_rest_server( $callback ) {
+		$had_server      = array_key_exists( 'wp_rest_server', $GLOBALS );
+		$original_server = $had_server ? $GLOBALS['wp_rest_server'] : null;
+		$GLOBALS['wp_rest_server'] = null;
+
+		try {
+			return call_user_func( $callback );
+		} finally {
+			if ( $had_server ) {
+				$GLOBALS['wp_rest_server'] = $original_server;
+			} else {
+				unset( $GLOBALS['wp_rest_server'] );
+			}
+		}
+	}
+
+	private function get_link_url( $response, $relation ) {
+		$headers = $response->get_headers();
+		if ( ! isset( $headers['Link'] ) ) {
+			return null;
+		}
+
+		$link_header = is_array( $headers['Link'] ) ? implode( ', ', $headers['Link'] ) : $headers['Link'];
+		$pattern     = '/<([^>]+)>;\\s*rel="' . preg_quote( $relation, '/' ) . '"/';
+		if ( ! preg_match( $pattern, $link_header, $matches ) ) {
+			return null;
+		}
+
+		return html_entity_decode( $matches[1], ENT_QUOTES, 'UTF-8' );
+	}
+
+
+	private function response_ids( $response ) {
+		return array_map( 'intval', wp_list_pluck( (array) $response->get_data(), 'id' ) );
 	}
 
 	private function get_items_by_id( $response ) {

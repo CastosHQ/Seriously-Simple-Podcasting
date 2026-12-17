@@ -36,6 +36,13 @@ class Settings_Handler implements Service {
 	protected $default_series_id;
 
 	/**
+	 * Password hash generated during this request.
+	 *
+	 * @var string|null
+	 */
+	protected $last_password_hash = null;
+
+	/**
 	 * Build all settings fields.
 	 *
 	 * @return array Fields to be displayed on settings page, grouped by section.
@@ -510,14 +517,17 @@ class Settings_Handler implements Service {
 	 */
 	public function encode_password( $password ) {
 
-		if ( $password && strlen( $password ) > 0 && '' !== $password ) {
-			$password = md5( $password );
-		} else {
-			$option   = get_option( 'ss_podcasting_protection_password' );
-			$password = $option;
+		if ( ! $password ) {
+			return get_option( 'ss_podcasting_protection_password' );
 		}
 
-		return $password;
+		if ( $this->last_password_hash === $password ) {
+			return $password;
+		}
+
+		$this->last_password_hash = wp_hash_password( $password );
+
+		return $this->last_password_hash;
 	}
 
 	/**

@@ -17,7 +17,7 @@ use SeriouslySimplePodcasting\Interfaces\Service;
 use SeriouslySimplePodcasting\Renderers\Renderer;
 use SeriouslySimplePodcasting\Repositories\Episode_Repository;
 use SeriouslySimplePodcasting\Repositories\Series_Repository;
-use SeriouslySimplePodcasting\Rest\Episodes_Rest_Controller;
+use SeriouslySimplePodcasting\Rest\Castos_Request_Authenticator;
 
 // Exit if accessed directly.
 if ( ! defined( 'ABSPATH' ) ) {
@@ -2102,7 +2102,7 @@ if ( ! function_exists( 'ssp_can_access_episode' ) ) {
 			return true;
 		}
 
-		if ( $request instanceof WP_REST_Request && Episodes_Rest_Controller::is_castos_authenticated( $request ) ) {
+		if ( $request instanceof WP_REST_Request && Castos_Request_Authenticator::is_authenticated( $request ) ) {
 			return true;
 		}
 

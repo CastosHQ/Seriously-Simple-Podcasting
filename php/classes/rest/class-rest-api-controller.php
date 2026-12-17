@@ -39,13 +39,6 @@ class Rest_Api_Controller {
 	protected $series_handler;
 
 	/**
-	 * Whether cookie authentication has been checked for current request.
-	 *
-	 * @var bool
-	 */
-	private $cookie_authenticated = false;
-
-	/**
 	 * Gets the default podcast data.
 	 *
 	 * @return array Podcast data array.
@@ -144,7 +137,7 @@ class Rest_Api_Controller {
 	 * @return mixed
 	 */
 	public function maybe_suspend_private_content_for_castos( $response, $handler, $request ) {
-		if ( $request instanceof \WP_REST_Request && Episodes_Rest_Controller::is_castos_authenticated( $request ) ) {
+		if ( $request instanceof \WP_REST_Request && Castos_Request_Authenticator::is_authenticated( $request ) ) {
 			$this->suspended_private_filters[ spl_object_hash( $request ) ] = ssp_frontend_controller()->suspend_private_content_filters();
 		}
 
@@ -248,12 +241,6 @@ class Rest_Api_Controller {
 	 * @return \WP_REST_Response Modified response.
 	 */
 	public function maybe_hide_meta_for_private_podcast( $response, $post, $request ) {
-		// Authenticate user from cookie if needed (only once per request)
-		if ( ! $this->cookie_authenticated ) {
-			static::authenticate_user_from_cookie();
-			$this->cookie_authenticated = true;
-		}
-
 		// Meta holds the media URLs, so it is hidden whenever the episode is inaccessible.
 		if ( ! ssp_can_access_episode( $post, $request ) ) {
 			unset( $response->data['meta'], $response->data['ssp_episode_guid'] );
@@ -389,7 +376,7 @@ class Rest_Api_Controller {
 	 * @return bool|\WP_Error True if HMAC authentication is valid, WP_Error otherwise.
 	 */
 	public function validate_connection_request( $request ) {
-		return Episodes_Rest_Controller::validate_castos_authentication( $request, array() );
+		return Castos_Request_Authenticator::validate( $request, array() );
 	}
 
 	/**
@@ -407,23 +394,17 @@ class Rest_Api_Controller {
 	}
 
 	/**
-	 * Authenticates WordPress user from cookie for REST API requests.
+	 * Does nothing; kept so existing callers keep working.
 	 *
-	 * WordPress REST API sets current user to 0 if no nonce is provided (CSRF protection).
-	 * This method manually authenticates from cookie if present to allow logged-in users
-	 * to access their content via REST API.
+	 * Cookie identity on REST requests is decided by core, which keeps the logged-in
+	 * user only when the request carries a valid REST nonce.
 	 *
-	 * Can be called statically from any REST controller class.
+	 * @deprecated 3.18.1
 	 *
 	 * @return void
 	 */
 	public static function authenticate_user_from_cookie() {
-		if ( get_current_user_id() === 0 && isset( $_COOKIE[ LOGGED_IN_COOKIE ] ) ) {
-			$user_id = wp_validate_auth_cookie( $_COOKIE[ LOGGED_IN_COOKIE ], 'logged_in' );
-			if ( $user_id && $user_id > 0 ) {
-				wp_set_current_user( $user_id );
-			}
-		}
+		_deprecated_function( __METHOD__, '3.18.1' );
 	}
 
 	/**
@@ -503,23 +484,14 @@ class Rest_Api_Controller {
 	}
 
 	/**
-	 * Permission callback for audio player REST endpoint
+	 * Allows every request to the audio player route.
 	 *
-	 * Sets up user authentication context before authorization checks run.
-	 *
-	 * Root cause: WordPress REST API cookie authentication REQUIRES a nonce (X-WP-Nonce header
-	 * or _wpnonce parameter) for CSRF protection. Without a nonce, WordPress explicitly sets
-	 * the current user to 0 during the authentication phase (see wp-includes/rest-api.php,
-	 * rest_cookie_check_errors(), line 1128). This happens BEFORE the permission_callback
-	 * is executed, regardless of whether permission_callback is __return_true or a custom callback.
-	 *
-	 * Since our endpoint may be called without a nonce (e.g., direct browser requests), we manually
-	 * authenticate from the cookie to ensure logged-in users are identified before authorization
-	 * checks in check_episode_access() run.
+	 * Access to the episode is checked in get_episode_audio_player() through
+	 * check_episode_access(), which returns a REST error for inaccessible episodes.
 	 *
 	 * @param \WP_REST_Request $request Full data about the request.
 	 *
-	 * @return bool Always returns true to allow the request, but sets up user context
+	 * @return bool Always true.
 	 */
 	public function audio_player_permissions_check( $request ) {
 		// Always return true to allow the request
@@ -581,9 +553,6 @@ class Rest_Api_Controller {
 	 * @return true|\WP_Error True if access allowed, WP_Error if access denied
 	 */
 	protected function check_episode_access( $episode_id, $request = null ) {
-
-		$this->authenticate_user_from_cookie();
-
 		// Validate episode ID
 		if ( empty( $episode_id ) ) {
 			return new \WP_Error(

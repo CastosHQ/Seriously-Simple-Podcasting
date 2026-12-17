@@ -46,6 +46,19 @@ class EpisodesRestControllerCastosAuthTest extends \Codeception\TestCase\WPTestC
 		$this->assertTrue( Castos_Request_Authenticator::validate( $request, $body ) );
 	}
 
+	/** A future timestamp keeps the nonce record through the freshness window. */
+	public function test_future_timestamp_nonce_record_lasts_through_freshness_window() {
+		$timestamp = time() + 200;
+		$nonce     = $this->nonce();
+		$request   = $this->action_bound_request( 'GET', '/ssp/v1/episodes', array(), $timestamp, $nonce );
+
+		$this->assertTrue( Castos_Request_Authenticator::validate( $request, array() ) );
+		$timeout_option = '_transient_timeout_ssp_castos_nonce_' . md5( $nonce );
+		$timeout        = (int) get_option( $timeout_option );
+		$this->assertGreaterThanOrEqual( $timestamp + 5 * MINUTE_IN_SECONDS, $timeout );
+		$this->assertLessThanOrEqual( $timestamp + 5 * MINUTE_IN_SECONDS + 2, $timeout );
+	}
+
 	/** An authenticated GET collection request with an empty body authenticates. */
 	public function test_action_bound_get_with_empty_body_passes() {
 		$request = $this->action_bound_request( 'GET', '/ssp/v1/episodes', array(), time(), $this->nonce() );

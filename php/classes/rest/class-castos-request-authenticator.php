@@ -82,7 +82,7 @@ class Castos_Request_Authenticator {
 
 		// Reject nonce reuse within the freshness window. Checked after signature verification so
 		// the nonce store can only ever hold values an attacker could not have forged.
-		if ( self::is_nonce_used( $nonce ) ) {
+		if ( self::is_nonce_used( $nonce, (int) $timestamp ) ) {
 			return new \WP_Error( 'replayed_nonce', 'Request signature invalid.', $status_401 );
 		}
 
@@ -111,8 +111,10 @@ class Castos_Request_Authenticator {
 	 * Records a verified nonce and reports whether it was already seen.
 	 *
 	 * Only valid (signature-verified) nonces reach this point, so the store
-	 * cannot be flooded with forged values. The TTL matches the signature
-	 * freshness window, after which the timestamp check rejects the request anyway.
+	 * cannot be flooded with forged values. The record lasts until the signed timestamp
+	 * leaves the freshness window, after which the timestamp check rejects the request
+	 * anyway. Counting from the timestamp rather than from now keeps a request signed
+	 * by a clock that runs ahead from being replayed after the record expires.
 	 *
 	 * The first claim is atomic via wp_cache_add(), which fails if the key already
 	 * exists — closing the read-then-write race between concurrent replays on sites
@@ -124,14 +126,16 @@ class Castos_Request_Authenticator {
 	 * @since 3.16.3
 	 * @since 3.18.1 Moved from Episodes_Rest_Controller::is_nonce_used().
 	 *
-	 * @param string $nonce Per-request nonce header value.
+	 * @param string $nonce     Per-request nonce header value.
+	 * @param int    $timestamp Signed request timestamp.
 	 *
 	 * @return bool True if the nonce was already used (replay), false on first use.
 	 */
-	private static function is_nonce_used( $nonce ) {
+	private static function is_nonce_used( $nonce, $timestamp ) {
 		$key = 'ssp_castos_nonce_' . md5( $nonce );
+		$ttl = max( 1, $timestamp + self::signature_freshness() - time() + 1 );
 
-		if ( ! wp_cache_add( $key, 1, 'ssp_castos_nonce', self::signature_freshness() ) ) {
+		if ( ! wp_cache_add( $key, 1, 'ssp_castos_nonce', $ttl ) ) {
 			return true;
 		}
 
@@ -139,7 +143,7 @@ class Castos_Request_Authenticator {
 			return true;
 		}
 
-		set_transient( $key, 1, self::signature_freshness() );
+		set_transient( $key, 1, $ttl );
 
 		return false;
 	}

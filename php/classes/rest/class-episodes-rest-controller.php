@@ -43,15 +43,6 @@ use WP_Query;
 class Episodes_Rest_Controller extends WP_REST_Controller {
 
 	/**
-	 * The last request that passed Castos authentication.
-	 *
-	 * The nonce is single-use, so later checks on the same request read this instead.
-	 *
-	 * @var \WP_REST_Request|null
-	 */
-	protected static $castos_authenticated_request;
-
-	/**
 	 * REST API namespace.
 	 *
 	 * @var string
@@ -80,12 +71,22 @@ class Episodes_Rest_Controller extends WP_REST_Controller {
 	protected $episode_repository;
 
 	/**
+	 * Runs episode queries limited to what the current user may read.
+	 *
+	 * @since 3.18.1
+	 *
+	 * @var Episode_Visibility_Query
+	 */
+	private $visibility_query;
+
+	/**
 	 * Constructor.
 	 *
 	 * @param Episode_Repository $episode_repository Episode repository instance.
 	 */
 	public function __construct( $episode_repository ) {
 		$this->episode_repository = $episode_repository;
+		$this->visibility_query   = new Episode_Visibility_Query();
 
 		$this->namespace  = 'ssp/v1';
 		$this->rest_base  = '/episodes';
@@ -156,190 +157,30 @@ class Episodes_Rest_Controller extends WP_REST_Controller {
 	/**
 	 * Validates Castos authentication headers.
 	 *
-	 * Requires the action-bound headers (X-Castos-Signature, X-Castos-Timestamp, X-Castos-Nonce),
-	 * verifies the signature against the stored API token over the method/path/body/timestamp/nonce
-	 * canonical message, and rejects reused nonces.
+	 * @since 3.14.0
+	 * @deprecated 3.18.1 Use Castos_Request_Authenticator::validate().
 	 *
-	 * Static method for use in filters and other contexts.
-	 *
-	 * @param \WP_REST_Request $request     Full data about the request.
+	 * @param \WP_REST_Request $request      Full data about the request.
 	 * @param array            $request_data Request data to use for signature calculation (typically JSON body or empty array for GET).
 	 *
 	 * @return bool|\WP_Error True if authentication is valid, WP_Error if invalid (with appropriate error code).
 	 */
 	public static function validate_castos_authentication( $request, $request_data = array() ) {
-		if ( null !== self::$castos_authenticated_request && $request === self::$castos_authenticated_request ) {
-			return true;
-		}
-
-		$signature  = $request->get_header( 'X-Castos-Signature' );
-		$timestamp  = $request->get_header( 'X-Castos-Timestamp' );
-		$status_401 = array( 'status' => 401 );
-
-		if ( empty( $signature ) || empty( $timestamp ) ) {
-			return new \WP_Error( 'missing_signature', 'No signature or timestamp provided.', $status_401 );
-		}
-
-		if ( ! ctype_digit( (string) $timestamp ) || abs( time() - (int) $timestamp ) > self::signature_freshness() ) {
-			return new \WP_Error( 'invalid_timestamp', 'Invalid timestamp provided.', $status_401 );
-		}
-
-		$stored_key = ssp_get_option( 'podmotor_account_api_token' );
-
-		if ( empty( $stored_key ) ) {
-			return new \WP_Error( 'no_api_key', 'Request signature invalid.', $status_401 );
-		}
-
-		$nonce = $request->get_header( 'X-Castos-Nonce' );
-
-		// Require the action-bound nonce. Castos sends it for every authenticated request to
-		// SSP >= 3.16.2, so a missing nonce is never a legitimate request to this version.
-		if ( empty( $nonce ) ) {
-			return new \WP_Error( 'missing_nonce', 'Request signature invalid.', $status_401 );
-		}
-
-		$expected_signature = self::action_bound_signature( $request, $request_data, $timestamp, $nonce, $stored_key );
-
-		if ( ! hash_equals( $expected_signature, $signature ) ) {
-			return new \WP_Error( 'invalid_signature', 'Request signature invalid.', $status_401 );
-		}
-
-		// Reject nonce reuse within the freshness window. Checked after signature verification so
-		// the nonce store can only ever hold values an attacker could not have forged.
-		if ( self::is_nonce_used( $nonce ) ) {
-			return new \WP_Error( 'replayed_nonce', 'Request signature invalid.', $status_401 );
-		}
-
-		self::$castos_authenticated_request = $request;
-
-		return true;
+		return Castos_Request_Authenticator::validate( $request, $request_data );
 	}
 
 	/**
 	 * Checks whether a GET request carries valid Castos authentication.
 	 *
-	 * Safe to call repeatedly for the same request, e.g. from REST field callbacks.
-	 *
 	 * @since 3.17.1
+	 * @deprecated 3.18.1 Use Castos_Request_Authenticator::is_authenticated().
 	 *
 	 * @param \WP_REST_Request $request Full data about the request.
 	 *
 	 * @return bool
 	 */
 	public static function is_castos_authenticated( $request ) {
-		return true === static::validate_castos_authentication( $request, array() );
-	}
-
-	/**
-	 * Records a verified nonce and reports whether it was already seen.
-	 *
-	 * Only valid (signature-verified) nonces reach this point, so the store
-	 * cannot be flooded with forged values. The TTL matches the signature
-	 * freshness window, after which the timestamp check rejects the request anyway.
-	 *
-	 * The first claim is atomic via wp_cache_add(), which fails if the key already
-	 * exists — closing the read-then-write race between concurrent replays on sites
-	 * with a persistent object cache. A transient provides the durable record (and
-	 * the store itself on sites without a persistent object cache, where wp_cache_add
-	 * is per-request only; there the residual replay is of the *same* request, which
-	 * the action binding already renders idempotent).
-	 *
-	 * @param string $nonce Per-request nonce header value.
-	 *
-	 * @return bool True if the nonce was already used (replay), false on first use.
-	 */
-	protected static function is_nonce_used( $nonce ) {
-		$key = 'ssp_castos_nonce_' . md5( $nonce );
-
-		if ( ! wp_cache_add( $key, 1, 'ssp_castos_nonce', self::signature_freshness() ) ) {
-			return true;
-		}
-
-		if ( false !== get_transient( $key ) ) {
-			return true;
-		}
-
-		set_transient( $key, 1, self::signature_freshness() );
-
-		return false;
-	}
-
-	/**
-	 * Returns the freshness window (in seconds) for Castos request timestamps and nonces.
-	 *
-	 * 5 minutes, per the Castos signer team's recommendation (no shorter than ~5 min) to
-	 * tolerate WordPress host clock skew. Replay is handled by the one-time nonce, so this
-	 * is a secondary guard rather than the primary defense.
-	 *
-	 * @return int
-	 */
-	protected static function signature_freshness() {
-		return 5 * MINUTE_IN_SECONDS;
-	}
-
-	/**
-	 * Builds the expected HMAC for the action-bound signature scheme.
-	 *
-	 * Binds the signature to the HTTP method, full request path (including the
-	 * REST prefix and any sub-directory), URL query, body, timestamp and per-request
-	 * nonce, matching the Castos client signer. The canonical message is
-	 * METHOD\nPATH\ncanonical_query\njson_body\ntimestamp\nnonce.
-	 *
-	 * PATH is reconstructed as the canonical `{home path}/{rest-prefix}{route}`
-	 * the Castos signer builds (it always signs the literal `/wp-json/` path),
-	 * rather than the raw request URI or `rest_url()`. This matches regardless of
-	 * the site's permalink structure, sub-directory install, or a reverse-proxy
-	 * path prefix.
-	 *
-	 * @param \WP_REST_Request $request      Full data about the request.
-	 * @param array            $request_data Request body used for signing.
-	 * @param string           $timestamp    Request timestamp header value.
-	 * @param string           $nonce        Per-request nonce header value.
-	 * @param string           $stored_key   Shared API token used as the HMAC secret.
-	 *
-	 * @return string Hex-encoded HMAC-SHA256 signature.
-	 */
-	protected static function action_bound_signature( $request, $request_data, $timestamp, $nonce, $stored_key ) {
-		$home_path = rtrim( (string) wp_parse_url( home_url(), PHP_URL_PATH ), '/' );
-		$path      = $home_path . '/' . trim( rest_get_url_prefix(), '/' ) . $request->get_route();
-
-		$message = implode(
-			"\n",
-			array(
-				strtoupper( $request->get_method() ),
-				$path,
-				self::canonical_query( $request->get_query_params() ),
-				json_encode( $request_data ),
-				$timestamp,
-				$nonce,
-			)
-		);
-
-		return hash_hmac( 'sha256', $message, $stored_key );
-	}
-
-	/**
-	 * Canonicalizes the URL query so signer and verifier hash byte-for-byte identical bytes:
-	 * keys sorted, RFC3986 encoding (space as %20, not '+'), empty query collapses to ''.
-	 * Mirrors App\Services\SSP\SspRequestSigner::canonicalQuery() in the Castos backend.
-	 *
-	 * Every received query param is bound — including Castos's `castos-nonce` cache-buster.
-	 * Any param an attacker adds or alters on a signed GET therefore changes the signed
-	 * message and fails verification: the query is authenticated, never trusted from the
-	 * URL alone. Only flat params are signed (Castos never sends bracket/array notation).
-	 *
-	 * @param array $query Query parameters as received (WP_REST_Request::get_query_params()).
-	 *
-	 * @return string
-	 */
-	protected static function canonical_query( $query ) {
-		if ( empty( $query ) ) {
-			return '';
-		}
-
-		ksort( $query );
-
-		return http_build_query( $query, '', '&', PHP_QUERY_RFC3986 );
+		return Castos_Request_Authenticator::is_authenticated( $request );
 	}
 
 	/**
@@ -374,7 +215,7 @@ class Episodes_Rest_Controller extends WP_REST_Controller {
 	 */
 	public function update_item_permissions_check( $request ) {
 		$request_data = $request->get_json_params();
-		return static::validate_castos_authentication( $request, $request_data );
+		return Castos_Request_Authenticator::validate( $request, $request_data );
 	}
 
 	/**
@@ -565,33 +406,6 @@ class Episodes_Rest_Controller extends WP_REST_Controller {
 	}
 
 	/**
-	 * Reports whether the request carries a valid WordPress REST nonce.
-	 *
-	 * Cookie-derived privilege (private statuses, unfiltered filter args) is granted only when
-	 * this passes, so a cross-site request that rides the login cookie without the nonce cannot
-	 * elevate. @wordpress/api-fetch sends the nonce (X-WP-Nonce) for block-editor callers.
-	 *
-	 * @param \WP_REST_Request $request Full data about the request.
-	 *
-	 * @return bool
-	 */
-	protected static function has_valid_rest_nonce( $request ) {
-		$nonce = $request->get_header( 'X-WP-Nonce' );
-
-		if ( empty( $nonce ) ) {
-			$nonce = $request->get_param( '_wpnonce' );
-		}
-
-		// A malformed request can supply a non-scalar _wpnonce (e.g. `?_wpnonce[]=x`);
-		// wp_verify_nonce() would choke on it, so treat anything non-scalar as no nonce.
-		if ( empty( $nonce ) || ! is_scalar( $nonce ) ) {
-			return false;
-		}
-
-		return (bool) wp_verify_nonce( $nonce, 'wp_rest' );
-	}
-
-	/**
 	 * Check collection edit permissions using the established authentication state.
 	 *
 	 * @since 3.17.1
@@ -649,6 +463,28 @@ class Episodes_Rest_Controller extends WP_REST_Controller {
 	}
 
 	/**
+	 * Runs one episode query. Castos-authenticated queries are not limited by the current user's rights.
+	 *
+	 * @since 3.18.1
+	 *
+	 * @param array  $query_args           Query arguments after all query filters.
+	 * @param string $context              Requested REST context.
+	 * @param bool   $castos_authenticated Whether Castos authentication succeeded.
+	 *
+	 * @return WP_Query
+	 */
+	private function query_episode_posts( $query_args, $context, $castos_authenticated ) {
+		if ( ! $castos_authenticated ) {
+			return $this->visibility_query->query( $query_args, $context );
+		}
+
+		$posts_query = new WP_Query();
+		$posts_query->query( $query_args );
+
+		return $posts_query;
+	}
+
+	/**
 	 * Get a collection of items
 	 *
 	 * @param \WP_REST_Request $request Full data about the request.
@@ -656,16 +492,8 @@ class Episodes_Rest_Controller extends WP_REST_Controller {
 	 * @return \WP_Error|\WP_REST_Response
 	 */
 	public function get_items( $request ) {
-		// WordPress REST API resets the current user to 0 when a cookie request arrives without a
-		// valid REST nonce (CSRF protection). Only restore that identity when a valid nonce is
-		// present — otherwise the request stays public. Block-editor callers use
-		// @wordpress/api-fetch, which sends X-WP-Nonce, so legitimate editor use is unaffected.
-		if ( self::has_valid_rest_nonce( $request ) ) {
-			Rest_Api_Controller::authenticate_user_from_cookie();
-		}
-
 		// Check if request has valid Castos authentication (optional for GET requests)
-		$castos_authenticated = true === static::validate_castos_authentication( $request, array() );
+		$castos_authenticated = Castos_Request_Authenticator::is_authenticated( $request );
 
 		$permission = $this->check_edit_context_permissions( $request, $castos_authenticated );
 		if ( is_wp_error( $permission ) ) {
@@ -706,11 +534,10 @@ class Episodes_Rest_Controller extends WP_REST_Controller {
 			$args['date_query'][0]['after'] = $request['after'];
 		}
 
+		$filter = array();
 		if ( is_array( $request['filter'] ) ) {
-			$can_edit = $castos_authenticated || current_user_can( 'edit_posts' );
-			$filter   = $this->sanitize_filter_args( $request['filter'], $can_edit );
-			$args     = array_merge( $args, $filter );
-			unset( $args['filter'] );
+			$filter = $this->sanitize_filter_args( $request['filter'] );
+			$args   = array_merge( $args, $filter );
 		}
 
 		// Ensure array of post_types
@@ -749,9 +576,9 @@ class Episodes_Rest_Controller extends WP_REST_Controller {
 			}
 		}
 
-		// Execute the query
-		$posts_query  = new WP_Query();
-		$query_result = $posts_query->query( $query_args );
+		// Execute the query.
+		$posts_query  = $this->query_episode_posts( $query_args, $request['context'], $castos_authenticated );
+		$query_result = $posts_query->posts;
 
 		// Handle query results
 		$posts = array();
@@ -782,17 +609,16 @@ class Episodes_Rest_Controller extends WP_REST_Controller {
 			$posts[] = $posts_controller->prepare_response_for_collection( $data );
 		}
 
-		// Calc total post count.
-		// Safe to use found_posts for all requests because sanitize_filter_args()
-		// prevents unauthenticated users from overriding post_status via the allowlist.
+		// Calc total post count. Non-Castos queries use the same visibility condition as the item check;
+		// Castos-authenticated queries remain unfiltered.
 		$page        = (int) $query_args['paged'];
 		$total_posts = $posts_query->found_posts;
 
 		// Out-of-bounds, run the query again without LIMIT for total count.
 		if ( $total_posts < 1 ) {
-			unset( $query_args['paged'] );
-			$count_query = new WP_Query();
-			$count_query->query( $query_args );
+			$count_args = $query_args;
+			unset( $count_args['paged'], $count_args['offset'] );
+			$count_query = $this->query_episode_posts( $count_args, $request['context'], $castos_authenticated );
 			$total_posts = $count_query->found_posts;
 		}
 
@@ -829,50 +655,59 @@ class Episodes_Rest_Controller extends WP_REST_Controller {
 		$response->header( 'X-WP-Total', (int) $total_posts );
 		$response->header( 'X-WP-TotalPages', (int) $max_pages );
 
-		// Construct base url for pagination links
-		if ( ! empty( $request_params['filter'] ) ) {
-			// Normalize the pagination params.
-			unset( $request_params['filter']['posts_per_page'] );
-			unset( $request_params['filter']['paged'] );
-		}
-		$base = add_query_arg( $request_params, rest_url( sprintf( '/%s/%s', $this->namespace, $this->rest_base ) ) );
-
-		// Create link for previous page, if needed
-		if ( $page > 1 ) {
-			$prev_page = $page - 1;
-			if ( $prev_page > $max_pages ) {
-				$prev_page = $max_pages;
-			}
-			$prev_link = add_query_arg( 'page', $prev_page, $base );
-			$response->link_header( 'prev', $prev_link );
-		}
-
-		// Create link for next page, if needed
-		if ( $max_pages > $page ) {
-			$next_page = $page + 1;
-			$next_link = add_query_arg( 'page', $next_page, $base );
-			$response->link_header( 'next', $next_link );
-		}
+		$this->add_pagination_links( $response, $request, $filter, $query_args, $page, (int) $max_pages );
 
 		return $response;
 	}
 
 	/**
-	 * Sanitize filter args based on authentication status.
+	 * Adds the previous and next page links to an episode collection response.
 	 *
-	 * Uses an allowlist for unauthenticated requests to prevent query injection.
-	 * Authenticated users and Castos requests pass through unfiltered.
+	 * @since 3.18.1
 	 *
-	 * @param array $filter   Raw filter arguments from the request.
-	 * @param bool  $can_edit Whether the user has edit_posts capability or Castos auth.
+	 * @param \WP_REST_Response $response   Collection response.
+	 * @param \WP_REST_Request  $request    Full data about the request.
+	 * @param array             $filter     Sanitized filter arguments.
+	 * @param array             $query_args Final query arguments.
+	 * @param int               $page       Current page.
+	 * @param int               $max_pages  Total page count.
+	 */
+	private function add_pagination_links( $response, $request, $filter, $query_args, $page, $max_pages ) {
+		// WP_Query lets a numeric offset override the page, so page links would repeat the same episodes.
+		if ( isset( $query_args['offset'] ) && is_numeric( $query_args['offset'] ) ) {
+			return;
+		}
+
+		$request_params = $request->get_query_params();
+		unset( $request_params['filter'] );
+		if ( isset( $filter['posts_per_page'] ) ) {
+			$request_params['per_page'] = $filter['posts_per_page'];
+		}
+		unset( $filter['posts_per_page'], $filter['paged'] );
+		if ( ! empty( $filter ) ) {
+			$request_params['filter'] = $filter;
+		}
+		$base = add_query_arg( urlencode_deep( $request_params ), rest_url( $request->get_route() ) );
+
+		if ( $max_pages > 0 && $page > 1 ) {
+			$response->link_header( 'prev', add_query_arg( 'page', min( $page - 1, $max_pages ), $base ) );
+		}
+
+		if ( $max_pages > $page ) {
+			$response->link_header( 'next', add_query_arg( 'page', $page + 1, $base ) );
+		}
+	}
+
+	/**
+	 * Sanitize filter args.
+	 *
+	 * Uses a strict allowlist and type validation for every caller.
+	 *
+	 * @param array $filter Raw filter arguments from the request.
 	 *
 	 * @return array Sanitized filter arguments.
 	 */
-	protected function sanitize_filter_args( array $filter, bool $can_edit ): array {
-		if ( $can_edit ) {
-			return $filter;
-		}
-
+	protected function sanitize_filter_args( array $filter ): array {
 		$allowed_keys = array(
 			's',
 			'orderby',
@@ -880,24 +715,29 @@ class Episodes_Rest_Controller extends WP_REST_Controller {
 			'posts_per_page',
 			'paged',
 			'offset',
-			'date_query',
 		);
 
 		$sanitized = array_intersect_key( $filter, array_flip( $allowed_keys ) );
 
+		foreach ( $sanitized as $key => $value ) {
+			if ( ! is_scalar( $value ) ) {
+				unset( $sanitized[ $key ] );
+			}
+		}
+
 		if ( isset( $sanitized['s'] ) ) {
-			$sanitized['s'] = sanitize_text_field( $sanitized['s'] );
+			$sanitized['s'] = sanitize_text_field( (string) $sanitized['s'] );
 		}
 
 		if ( isset( $sanitized['order'] ) ) {
-			$sanitized['order'] = in_array( strtolower( (string) $sanitized['order'] ), array( 'asc', 'desc' ), true )
-				? strtolower( $sanitized['order'] )
-				: 'desc';
+			$order              = strtolower( (string) $sanitized['order'] );
+			$sanitized['order'] = in_array( $order, array( 'asc', 'desc' ), true ) ? $order : 'desc';
 		}
 
 		if ( isset( $sanitized['orderby'] ) ) {
 			$allowed_orderby = array( 'date', 'id', 'include', 'title', 'slug', 'menu_order' );
-			if ( ! in_array( (string) $sanitized['orderby'], $allowed_orderby, true ) ) {
+			$orderby         = (string) $sanitized['orderby'];
+			if ( ! in_array( $orderby, $allowed_orderby, true ) ) {
 				$sanitized['orderby'] = 'date';
 			}
 		}
@@ -912,10 +752,6 @@ class Episodes_Rest_Controller extends WP_REST_Controller {
 
 		if ( isset( $sanitized['offset'] ) ) {
 			$sanitized['offset'] = max( 0, absint( $sanitized['offset'] ) );
-		}
-
-		if ( isset( $sanitized['date_query'] ) && ! is_array( $sanitized['date_query'] ) ) {
-			unset( $sanitized['date_query'] );
 		}
 
 		return $sanitized;
@@ -951,7 +787,7 @@ class Episodes_Rest_Controller extends WP_REST_Controller {
 		}
 
 		// Map to proper WP_Query orderby param.
-		if ( isset( $query_args['orderby'] ) && isset( $request['orderby'] ) ) {
+		if ( isset( $query_args['orderby'] ) && is_string( $query_args['orderby'] ) ) {
 			$orderby_mappings = array(
 				'id'            => 'ID',
 				'include'       => 'post__in',
@@ -959,92 +795,12 @@ class Episodes_Rest_Controller extends WP_REST_Controller {
 				'include_slugs' => 'post_name__in',
 			);
 
-			if ( isset( $orderby_mappings[ $request['orderby'] ] ) ) {
-				$query_args['orderby'] = $orderby_mappings[ $request['orderby'] ];
+			if ( isset( $orderby_mappings[ $query_args['orderby'] ] ) ) {
+				$query_args['orderby'] = $orderby_mappings[ $query_args['orderby'] ];
 			}
 		}
 
 		return $query_args;
-	}
-
-	/**
-	 * Get all the WP Query vars that are allowed for the API request.
-	 *
-	 * @return array
-	 */
-	protected function get_allowed_query_vars( $post_types ) {
-		global $wp;
-		$edit_posts = true;
-
-		/**
-		 * Filter the publicly allowed query vars.
-		 *
-		 * Allows adjusting of the default query vars that are made public.
-		 *
-		 * @param array  Array  of allowed WP_Query query vars.
-		 */
-		$valid_vars = apply_filters( 'query_vars', $wp->public_query_vars );
-
-		/**
-		 * We allow 'private' query vars for authorized users only.
-		 *
-		 * It the user has `edit_posts` capabilty for *every* requested post
-		 * type, we also allow use of private query parameters, which are only
-		 * undesirable on the frontend, but are safe for use in query strings.
-		 *
-		 * To disable anyway, use `add_filter( 'rest_private_query_vars',
-		 * '__return_empty_array' );`
-		 *
-		 * @param array $private_query_vars Array of allowed query vars for
-		 *                                    authorized users.
-		 *
-		 * @var boolean
-		 */
-		foreach ( $post_types as $post_type ) {
-			$post_type_obj = get_post_type_object( $post_type );
-			if ( ! current_user_can( $post_type_obj->cap->edit_posts ) ) {
-				$edit_posts = false;
-				break;
-			}
-		}
-		if ( $edit_posts ) {
-			$private    = apply_filters( 'rest_private_query_vars', $wp->private_query_vars );
-			$valid_vars = array_merge( $valid_vars, $private );
-		}
-
-		// Define our own in addition to WP's normal vars.
-		$rest_valid = array(
-			'author__in',
-			'author__not_in',
-			'ignore_sticky_posts',
-			'menu_order',
-			'offset',
-			'post__in',
-			'post__not_in',
-			'post_parent',
-			'post_parent__in',
-			'post_parent__not_in',
-			'posts_per_page',
-			'date_query',
-		);
-		$valid_vars = array_merge( $valid_vars, $rest_valid );
-
-		/**
-		 * Filter allowed query vars for the REST API.
-		 *
-		 * This filter allows you to add or remove query vars from the final
-		 * allowed list for all requests, including unauthenticated ones. To
-		 * alter the vars for editors only, {@see rest_private_query_vars}.
-		 *
-		 * @param array {
-		 *    Array of allowed WP_Query query vars.
-		 *
-		 * @param string $allowed_query_var The query var to allow.
-		 * }
-		 */
-		$valid_vars = apply_filters( 'rest_query_vars', $valid_vars );
-
-		return $valid_vars;
 	}
 
 	/**
@@ -1169,7 +925,7 @@ class Episodes_Rest_Controller extends WP_REST_Controller {
 			'validate_callback' => array( $this, 'validate_user_can_query_private_statuses' ),
 		);
 		$params['filter'] = array(
-			'description' => __( 'Use WP Query arguments to modify the response; private query vars require appropriate authorization.' ),
+			'description' => __( 'Use the allowed query arguments to modify the response.', 'seriously-simple-podcasting' ),
 		);
 
 		$taxonomies = wp_list_filter( get_object_taxonomies( get_post_types( array(), 'names' ), 'objects' ), array( 'show_in_rest' => true ) );

@@ -83,32 +83,74 @@ class Feed_Handler implements Service {
 	 * @return bool Whether the request has access.
 	 */
 	public function has_password_protected_access() {
-		// Allow feed access by default.
-		$give_access = true;
-
-		// Check if feed is password protected.
-		$protection = get_option( 'ss_podcasting_protect', '' );
-
-		// Handle feed protection if required.
-		if ( 'on' === $protection ) {
-			$give_access = false;
-
-			// Request password and give access if correct.
-			if ( ! isset( $_SERVER['PHP_AUTH_USER'] ) && ! isset( $_SERVER['PHP_AUTH_PW'] ) ) {
-				$give_access = false;
-			} else {
-				$username = get_option( 'ss_podcasting_protection_username' );
-				$password = get_option( 'ss_podcasting_protection_password' );
-
-				if ( $_SERVER['PHP_AUTH_USER'] === $username ) {
-					if ( md5( $_SERVER['PHP_AUTH_PW'] ) === $password ) {
-						$give_access = true;
-					}
-				}
-			}
+		if ( 'on' !== get_option( 'ss_podcasting_protect', '' ) ) {
+			return true;
 		}
 
-		return $give_access;
+		if ( ! isset( $_SERVER['PHP_AUTH_USER'], $_SERVER['PHP_AUTH_PW'] ) ) {
+			return false;
+		}
+
+		// WordPress slashes Basic Auth values before this method, so unslash them before comparison.
+		$stored_username = get_option( 'ss_podcasting_protection_username' );
+
+		if ( ! is_string( $stored_username ) || ! hash_equals( $stored_username, wp_unslash( $_SERVER['PHP_AUTH_USER'] ) ) ) {
+			return false;
+		}
+
+		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Sanitizing would change the password; it is only hashed and compared, never output or stored as entered.
+		return $this->check_feed_password( wp_unslash( $_SERVER['PHP_AUTH_PW'] ) );
+	}
+
+	/**
+	 * Check a password against the stored feed password and refresh an outdated hash.
+	 *
+	 * @since 3.18.1
+	 *
+	 * @param string $password Password from the request.
+	 *
+	 * @return bool Whether the password matches.
+	 */
+	protected function check_feed_password( $password ) {
+		$stored_password = get_option( 'ss_podcasting_protection_password' );
+
+		if ( ! is_string( $stored_password ) || '' === $stored_password ) {
+			return false;
+		}
+
+		if ( ! wp_check_password( $password, $stored_password ) ) {
+			return false;
+		}
+
+		if ( ! $this->feed_password_needs_rehash( $stored_password ) ) {
+			return true;
+		}
+
+		$rehash = $this->settings_handler->encode_password( $password );
+		// Save the rehash only when it accepts this password; hashing trims surrounding spaces.
+		if ( wp_check_password( $password, $rehash ) ) {
+			update_option( 'ss_podcasting_protection_password', $rehash );
+		}
+
+		return true;
+	}
+
+	/**
+	 * Determine whether the stored feed password hash should be replaced.
+	 *
+	 * @since 3.18.1
+	 *
+	 * @param string $hash Stored password hash.
+	 *
+	 * @return bool Whether the hash is outdated.
+	 */
+	protected function feed_password_needs_rehash( $hash ) {
+		// Checked first: wp_password_needs_rehash() returns false for every hash when a custom hasher is set.
+		if ( preg_match( '/^[a-f0-9]{32}$/', $hash ) ) {
+			return true;
+		}
+
+		return function_exists( 'wp_password_needs_rehash' ) && wp_password_needs_rehash( $hash );
 	}
 
 	/**

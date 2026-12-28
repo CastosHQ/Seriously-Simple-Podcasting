@@ -79,6 +79,22 @@ class Paid_Memberships_Pro_Integrator extends Abstract_Integrator {
 	 */
 	const EVENT_REVOKE_SUBSCRIBERS = 'ssp_pmpro_revoke_subscribers';
 
+	/**
+	 * Option with the required levels of a series.
+	 *
+	 * @var string
+	 */
+	const SERIES_LEVELS_OPTION = 'series_%s_pmpro_levels';
+
+	/** Access to one restricted series of an episode is enough. */
+	const ANY_SERIES_GRANTS_ACCESS = true;
+
+	/**
+	 * Episode currently being checked.
+	 *
+	 * @var \WP_Post|null
+	 */
+	protected $checked_episode;
 
 	/**
 	 * Initialize the Paid Memberships Pro integrator.
@@ -104,9 +120,10 @@ class Paid_Memberships_Pro_Integrator extends Abstract_Integrator {
 
 		if ( is_admin() && ! ssp_is_ajax() ) {
 			$this->init_integration_settings();
-		} elseif ( self::integration_enabled() ) {
-				$this->protect_private_series();
-				$this->print_private_podcast_feeds();
+		}
+
+		if ( self::integration_enabled() ) {
+			$this->protect_private_series();
 		}
 
 		if ( ssp_is_connected_to_castos() ) {
@@ -403,28 +420,6 @@ class Paid_Memberships_Pro_Integrator extends Abstract_Integrator {
 	}
 
 	/**
-	 * Gets Castos podcast by SSP series ID.
-	 *
-	 * @since 3.4.1
-	 *
-	 * @param int $series_id
-	 *
-	 * @return array
-	 */
-	public function get_castos_podcast_by_series_id( $series_id ) {
-		$castos_podcasts = $this->get_castos_podcasts();
-
-		foreach ( $castos_podcasts as $castos_podcast ) {
-			if ( isset( $castos_podcast['series_id'] ) && $series_id === $castos_podcast['series_id'] ) {
-				return $castos_podcast;
-			}
-		}
-
-		return array();
-	}
-
-
-	/**
 	 * Gets users series map.
 	 *
 	 * @return array
@@ -529,18 +524,113 @@ class Paid_Memberships_Pro_Integrator extends Abstract_Integrator {
 	 * */
 	protected function protect_private_series() {
 		add_filter( 'pmpro_has_membership_access_filter', array( $this, 'access_filter' ), 10, 4 );
-		add_action( 'ssp_before_feed', array( $this, 'protect_feed_access' ) );
+		add_filter( 'pmpro_membership_access_post', array( $this, 'membership_access_post' ), PHP_INT_MAX );
 
-		add_filter(
-			'ssp_show_media_player_in_content',
-			function ( $show ) {
-				if ( function_exists( 'pmpro_has_membership_access' ) && ! pmpro_has_membership_access() ) {
-					return false;
-				}
+		parent::protect_private_series();
+	}
 
-				return $show;
-			}
-		);
+	/**
+	 * Registers the player check and the list of private feeds.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @return void
+	 */
+	protected function register_frontend_hooks() {
+		add_filter( 'ssp_show_media_player_in_content', array( $this, 'filter_media_player' ) );
+		$this->print_private_podcast_feeds();
+	}
+
+	/**
+	 * Hides the player when Paid Memberships Pro refuses access.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param bool $show Existing decision.
+	 * @return bool
+	 */
+	public function filter_media_player( $show ) {
+		if ( function_exists( 'pmpro_has_membership_access' ) && ! pmpro_has_membership_access() ) {
+			return false;
+		}
+		return $show;
+	}
+
+	/**
+	 * Checks the episode's Paid Memberships Pro access.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param \WP_Post $episode Episode post.
+	 * @return bool
+	 */
+	protected function can_access_episode( $episode ) {
+		list( $has_access ) = $this->check_episode( $episode );
+		return $has_access;
+	}
+
+	/**
+	 * Checks the episode's Paid Memberships Pro post and term levels.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param \WP_Post $episode Episode post.
+	 * @return bool
+	 */
+	protected function is_episode_restricted( $episode ) {
+		list( , $episode_level_ids ) = $this->check_episode( $episode );
+		return (bool) $episode_level_ids;
+	}
+
+	/**
+	 * Asks Paid Memberships Pro about this episode, whatever object the main query found.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param \WP_Post $episode Episode post.
+	 * @return array Whether the current user has access, and the level IDs set on the episode itself.
+	 */
+	protected function check_episode( $episode ) {
+		if ( ! function_exists( 'pmpro_has_membership_access' ) ) {
+			return array( false, array() );
+		}
+
+		$previous              = $this->checked_episode;
+		$this->checked_episode = $episode;
+		try {
+			return pmpro_has_membership_access( $episode->ID, get_current_user_id(), true );
+		} finally {
+			$this->checked_episode = $previous;
+		}
+	}
+
+	/**
+	 * Uses the requested episode during the shared access check.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param mixed $post PMPro's selected object.
+	 * @return mixed
+	 */
+	public function membership_access_post( $post ) {
+		return $this->checked_episode ?? $post;
+	}
+
+	/**
+	 * Leaves lists unfiltered when the per-episode opt-out is in use.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param array    $rules  Existing rules.
+	 * @param array    $series Series terms.
+	 * @param \WP_User $user   Current user.
+	 * @return array
+	 */
+	public function add_membership_query_rule( $rules, $series, $user ) {
+		if ( has_filter( 'ssp_pmpro_protect_private_episodes' ) ) {
+			return $rules;
+		}
+		return parent::add_membership_query_rule( $rules, $series, $user );
 	}
 
 	/**
@@ -632,27 +722,15 @@ class Paid_Memberships_Pro_Integrator extends Abstract_Integrator {
 	}
 
 	/**
-	 * Protects access to private feeds.
-	 * */
-	public function protect_feed_access() {
-		$series_slug = $this->feed_handler->get_series_slug();
-		if ( empty( $series_slug ) ) {
-			return;
-		}
-		$series_term = get_term_by( 'slug', $this->feed_handler->get_series_slug(), ssp_series_taxonomy() );
-
-		if ( ! $series_term ) {
-			return;
-		}
-
-		$series_levels = $this->get_series_level_ids( $series_term->term_id );
-		$has_access    = $this->has_access( wp_get_current_user(), $series_levels );
-
-		if ( ! $has_access ) {
-			$description = wp_strip_all_tags( pmpro_get_no_access_message( '', $series_levels ) );
-			$this->feed_handler->render_feed_no_access( $series_term->term_id, $description );
-			exit();
-		}
+	 * Returns the Paid Memberships Pro feed message.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param array $levels Required levels.
+	 * @return string
+	 */
+	protected function feed_no_access_message( $levels ) {
+		return wp_strip_all_tags( pmpro_get_no_access_message( '', $levels ) );
 	}
 
 
@@ -689,66 +767,34 @@ class Paid_Memberships_Pro_Integrator extends Abstract_Integrator {
 			)
 		);
 
-		$is_admin   = is_admin() && ! ssp_is_ajax();
-		$is_podcast = in_array( $post->post_type, ssp_post_types() );
+		// The shared access check applies in wp-admin too.
+		$is_admin_view = is_admin() && ! ssp_is_ajax() && ! $this->checked_episode;
+		$is_podcast    = in_array( $post->post_type, ssp_post_types() );
 
 		// Users who can edit the episode must not be blocked.
 		$can_edit = user_can( $user, 'edit_post', $post->ID );
 
-		if ( $is_admin || $can_edit || ! $is_podcast || ! $access ) {
+		if ( $is_admin_view || $can_edit || ! $is_podcast || ! $access ) {
 			return $access;
 		}
 
-		$series = $this->get_episode_series( $post->ID );
+		$series_level_ids = $this->get_combined_level_ids( $this->get_episode_series( $post->ID ) );
 
-		foreach ( $series as $series_item ) {
-			$post_level_ids = array_merge( $post_level_ids, $this->get_series_level_ids( $series_item->term_id ) );
-		}
-
-		return $this->has_access( $user, $post_level_ids );
+		return $this->has_access( $user, array_merge( $post_level_ids, $series_level_ids ) );
 	}
 
 
 	/**
-	 * Check if user has access to the episode. Took the logic from PMPro.
+	 * Gets the IDs of the user's membership levels.
 	 *
-	 * @return bool
-	 * @see pmpro_has_membership_access()
-	 */
-	protected function has_access( $user, $related_level_ids ) {
-		if ( empty( $related_level_ids ) ) {
-			return true;
-		}
-
-		$user_levels = pmpro_getMembershipLevelsForUser( $user->ID );
-
-		$user_level_ids = array();
-
-		if ( is_array( $user_levels ) ) {
-			foreach ( $user_levels as $user_level ) {
-				$user_level_ids[] = $user_level->id;
-			}
-		}
-
-		return count( $user_level_ids ) && count( array_intersect( $user_level_ids, $related_level_ids ) );
-	}
-
-
-	/**
-	 * Gets series level ids.
+	 * @since 3.18.2
 	 *
-	 * @param $term_id
-	 *
+	 * @param int $user_id User ID.
 	 * @return int[]
 	 */
-	protected function get_series_level_ids( $term_id ) {
-		$levels    = (array) ssp_get_option( sprintf( 'series_%s_pmpro_levels', $term_id ), null );
-		$level_ids = array();
-		foreach ( $levels as $level ) {
-			$level_ids[] = (int) str_replace( 'lvl_', '', $level );
-		}
-
-		return array_filter( $level_ids );
+	protected function get_user_level_ids( $user_id ) {
+		$levels = pmpro_getMembershipLevelsForUser( $user_id );
+		return is_array( $levels ) ? wp_list_pluck( $levels, 'id' ) : array();
 	}
 
 
@@ -837,8 +883,6 @@ class Paid_Memberships_Pro_Integrator extends Abstract_Integrator {
 				),
 				$levels_url
 			);
-
-			return $settings;
 		}
 
 		$checkbox_options = array();
@@ -847,46 +891,12 @@ class Paid_Memberships_Pro_Integrator extends Abstract_Integrator {
 			$checkbox_options[ 'lvl_' . $level->id ] = sprintf( 'Require %s to access', $level->name );
 		}
 
-		foreach ( $series as $series_item ) {
-			$series_item_settings = array(
-				'id'          => sprintf( 'series_%s_pmpro_levels', $series_item->term_id ),
-				'label'       => $series_item->name,
-				'type'        => 'select2_multi',
-				'options'     => $checkbox_options,
-				'description' => 'Require enrollment to level',
-			);
-
-			if ( ! $this->is_series_protected_in_castos( $series_item->term_id ) ) {
-				$series_item_settings['type']        = 'info';
-				$series_item_settings['description'] = 'Please first make this podcast private in your Castos dashboard';
-			}
-
-			$settings['fields'][] = $series_item_settings;
-		}
+		$settings['fields'] = array_merge(
+			$settings['fields'],
+			$this->membership_settings_fields( $series, $checkbox_options, 'Require enrollment to level' )
+		);
 
 		return $settings;
-	}
-
-
-	/**
-	 * Check if the series is protected on Castos side.
-	 *
-	 * @param int  $series_id
-	 * @param bool $default
-	 *
-	 * @return bool|mixed
-	 */
-	protected function is_series_protected_in_castos( $series_id, $default = false ) {
-		$podcasts = $this->get_castos_podcasts();
-
-		foreach ( $podcasts as $podcast ) {
-			if ( isset( $podcast['series_id'] ) && $series_id === $podcast['series_id'] ) {
-				return $podcast['is_feed_protected'];
-			}
-		}
-
-		// Return true
-		return $default;
 	}
 
 

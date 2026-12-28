@@ -132,6 +132,8 @@ class Ajax_Handler {
 				throw new \Exception();
 			}
 
+			$this->user_capability_check();
+
 			$this->admin_notices_handler->remove_constant_notice( $id );
 
 			wp_send_json_success();

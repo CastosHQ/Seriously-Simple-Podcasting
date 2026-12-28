@@ -40,6 +40,27 @@ class RSSImportHandlerTest extends \Codeception\TestCase\WPTestCase
      */
     private $feed_url = self::FEED_URL;
 
+    /**
+     * HTTP URLs observed by the interceptor.
+     *
+     * @var string[]
+     */
+    private $requested_urls = [];
+
+    /**
+     * Arguments used for the feed request.
+     *
+     * @var array|null
+     */
+    private $feed_request_args;
+
+    /**
+     * User active before a test changes it.
+     *
+     * @var int
+     */
+    private $user_backup;
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -49,13 +70,20 @@ class RSSImportHandlerTest extends \Codeception\TestCase\WPTestCase
         // These are expected notices from WordPress core/themes and don't affect test functionality
         @do_action('init');
 
-        $this->push_bodies = [];
-        $this->push_reply  = [
+        $this->user_backup      = get_current_user_id();
+        $this->push_bodies      = [];
+        $this->requested_urls   = [];
+        $this->feed_request_args = null;
+        $this->push_reply       = [
             'body'     => wp_json_encode(['status' => 'success']),
             'response' => ['code' => 200],
         ];
-        $this->feed_xml    = $this->build_feed_xml();
-        $this->feed_url    = self::FEED_URL;
+        $this->feed_xml         = $this->build_feed_xml();
+        $this->feed_url         = self::FEED_URL;
+
+        // WordPress unregisters custom post types and taxonomies between tests.
+        ssp_app()->get_service('cpt_podcast_handler')->register_post_type();
+        ssp_app()->series_controller->register_taxonomy();
 
         add_filter('pre_http_request', [$this, 'intercept_http'], 10, 3);
     }
@@ -108,6 +136,7 @@ class RSSImportHandlerTest extends \Codeception\TestCase\WPTestCase
         remove_filter('pre_http_request', [$this, 'fail_feed_request'], 20);
         RSS_Import_Handler::reset_import_data();
         delete_option('ss_podcasting_podmotor_account_api_token');
+        wp_set_current_user($this->user_backup);
         parent::tearDown();
     }
 
@@ -116,7 +145,11 @@ class RSSImportHandlerTest extends \Codeception\TestCase\WPTestCase
      */
     public function intercept_http($preempt, $args, $url)
     {
+        $this->requested_urls[] = $url;
+
         if ($this->feed_url === $url) {
+            $this->feed_request_args = $args;
+
             return ['body' => $this->feed_xml, 'response' => ['code' => 200]];
         }
 
@@ -157,6 +190,19 @@ class RSSImportHandlerTest extends \Codeception\TestCase\WPTestCase
         }
 
         return $xml . '</channel></rss>';
+    }
+
+    /**
+     * Builds a feed from channel and item fragments used by data handling tests.
+     *
+     * @param string       $channel Channel XML.
+     * @param string|array $items   Item XML or item XML fragments.
+     *
+     * @return string
+     */
+    private function build_custom_feed_xml($channel, $items)
+    {
+        return '<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" xmlns:podcast="https://podcastindex.org/namespace/1.0" xmlns:googleplay="http://www.google.com/schemas/play-podcasts/1.0"><channel>' . $channel . implode('', (array) $items) . '</channel></rss>';
     }
 
     /**
@@ -441,6 +487,23 @@ class RSSImportHandlerTest extends \Codeception\TestCase\WPTestCase
 
         $this->assertSame('success', $response['status']);
         $this->assertCount(1, $this->find_series_by_name('example.com'));
+    }
+
+    /**
+     * A title containing only markup falls back to the feed URL name.
+     */
+    public function testImportWithMarkupOnlyTitleFallsBackToUrlName()
+    {
+        $this->feed_url = 'https://example.com/shows/fallback/rss';
+        $this->feed_xml = $this->build_custom_feed_xml(
+            '<title><![CDATA[<strong></strong>]]></title>',
+            '<item><title>Episode</title><guid>fallback-guid</guid><enclosure url="https://example.com/fallback.mp3" length="1000" type="audio/mpeg"/></item>'
+        );
+
+        $response = $this->run_import_chunk(RSS_Import_Handler::CREATE_NEW_SERIES);
+
+        $this->assertSame('success', $response['status']);
+        $this->assertCount(1, $this->find_series_by_name('Fallback'));
     }
 
     /**
@@ -1034,5 +1097,301 @@ class RSSImportHandlerTest extends \Codeception\TestCase\WPTestCase
             get_post_meta(0, 'ssp_original_guid', true),
             'A failed insert must not write meta against post ID 0'
         );
+    }
+
+    /**
+     * Normal feed text, markup, URLs, line breaks, and GUIDs keep their values.
+     */
+    public function testImportPreservesFeedFormattingUrlsAndGuids()
+    {
+        $description = "First line\nAges <5 and up -> all\nI <3 podcasts > all\nWhen x <y and more";
+        $content     = '<p>Show notes with <a href="https://example.com/notes">a link</a>.</p><ul><li>One</li><li>Two</li></ul><p><img src="https://example.com/notes.jpg" alt="Notes"></p>';
+        $excerpt     = '<p>Short <strong>excerpt</strong>.</p>';
+        $channel     = '<title><![CDATA[Show & Things 20%CBD \\path]]></title>' .
+            '<description><![CDATA[' . $description . ']]></description>' .
+            '<podcast:guid>podcast%20guid</podcast:guid>' .
+            '<itunes:category text="Health &amp; Fitness"><itunes:category text="Wellness &amp; Fitness"/></itunes:category>';
+        $item        = '<item>' .
+            '<title><![CDATA[Episode & 20%CBD \\path When x <y and more]]></title>' .
+            '<content:encoded><![CDATA[' . $content . ']]></content:encoded>' .
+            '<itunes:subtitle><![CDATA[' . $excerpt . ']]></itunes:subtitle>' .
+            '<guid isPermaLink="false">episode%20guid</guid>' .
+            '<enclosure url="https://episodes.example.com/audio.mp3?token=%2F&amp;signature=%3D" length="1000" type="audio/mpeg"/>' .
+            '</item>';
+        $this->feed_xml = $this->build_custom_feed_xml($channel, $item);
+        $administrator  = self::factory()->user->create(['role' => 'administrator']);
+        wp_set_current_user($administrator);
+        $series_id      = $this->create_series('Formatting Test');
+
+        $response = $this->run_import_chunk($series_id);
+
+        $this->assertSame('success', $response['status']);
+        $this->assertTrue($response['is_finished']);
+        $this->assertSame('Show & Things 20%CBD \\path', ssp_get_option('data_title', '', $series_id));
+        $this->assertSame('First line' . "\n" . 'Ages &lt;5 and up -> all' . "\n" . 'I &lt;3 podcasts > all' . "\n" . 'When x &lt;y and more', ssp_get_option('data_description', '', $series_id));
+        $this->assertSame('Health & Fitness', ssp_get_option('data_category', '', $series_id));
+        $this->assertSame('Wellness & Fitness', ssp_get_option('data_subcategory', '', $series_id));
+        $this->assertSame('podcast%20guid', ssp_get_option('data_guid', '', $series_id));
+
+        $episodes = get_posts(['post_type' => SSP_CPT_PODCAST, 'numberposts' => -1]);
+        $this->assertCount(1, $episodes);
+        $episode = $episodes[0];
+
+        $this->assertSame('Episode & 20%CBD \\path When x &lt;y and more', $episode->post_title);
+        $this->assertStringContainsString('<p>Show notes with', $episode->post_content);
+        $this->assertStringContainsString('<a href="https://example.com/notes">a link</a>', $episode->post_content);
+        $this->assertStringContainsString('<ul><li>One</li><li>Two</li></ul>', $episode->post_content);
+        $this->assertStringContainsString('<img', $episode->post_content);
+        $this->assertStringContainsString('src="https://example.com/notes.jpg"', $episode->post_content);
+        $this->assertStringContainsString('alt="Notes"', $episode->post_content);
+        $this->assertStringContainsString('</p>', $episode->post_content);
+        $this->assertSame($excerpt, $episode->post_excerpt);
+        $this->assertSame(
+            'https://episodes.example.com/audio.mp3?token=%2F&signature=%3D',
+            get_post_meta($episode->ID, 'audio_file', true)
+        );
+        $this->assertSame('episode%20guid', get_post_meta($episode->ID, 'ssp_original_guid', true));
+        $this->assertSame('episode%20guid', get_post_meta($episode->ID, 'ssp_episode_guid', true));
+    }
+
+    /**
+     * Unsupported markup is removed from plain channel fields and episode text.
+     *
+     * @dataProvider kses_parser_provider
+     */
+    public function testImportRemovesUnsupportedMarkupFromFeedData($force_legacy_parser)
+    {
+        $content = '<p contenteditable="true">Keep <style>.example { color: red; }</style> text <form action="/example">field</form></p><!-- <style> note --><p>Content after comment</p><p>More content</p><style>.unclosed-content { color: blue; }';
+        $excerpt = '<p contenteditable="true">Keep <style>.example { color: red; }</style> excerpt <form action="/example">field</form></p><!-- <style> note --><p>Excerpt after comment</p><p>More excerpt</p><style>.unclosed-excerpt { color: blue; }';
+        $channel = '<title><![CDATA[<strong>Plain title</strong>]]></title>' .
+            '<description><![CDATA[<em>Plain description</em>]]></description>' .
+            '<language><![CDATA[<em>en-US</em>]]></language>' .
+            '<copyright><![CDATA[<strong>Plain copyright</strong>]]></copyright>' .
+            '<itunes:subtitle><![CDATA[<strong>Plain subtitle</strong>]]></itunes:subtitle>' .
+            '<itunes:author><![CDATA[<em>Plain author</em>]]></itunes:author>' .
+            '<itunes:owner><itunes:name><![CDATA[<em>Plain owner</em>]]></itunes:name><itunes:email><![CDATA[<em>owner@example.com</em>]]></itunes:email></itunes:owner>' .
+            '<itunes:category text="&lt;strong&gt;Plain category&lt;/strong&gt;"><itunes:category text="&lt;em&gt;Plain subcategory&lt;/em&gt;"/></itunes:category>';
+        $item = '<item>' .
+            '<title><![CDATA[<strong>Plain episode title</strong>]]></title>' .
+            '<content:encoded><![CDATA[' . $content . ']]></content:encoded>' .
+            '<itunes:subtitle><![CDATA[' . $excerpt . ']]></itunes:subtitle>' .
+            '<guid isPermaLink="false">plain-markup-guid</guid>' .
+            '<enclosure url="https://example.com/plain.mp3" length="1000" type="audio/mpeg"/>' .
+            '</item>';
+        $this->feed_xml = $this->build_custom_feed_xml($channel, $item);
+        $series_id      = $this->create_series('Plain Text Test');
+        $administrator = self::factory()->user->create(['role' => 'administrator']);
+        wp_set_current_user($administrator);
+
+        $parser_filter = static function () use ($force_legacy_parser) {
+            return $force_legacy_parser;
+        };
+        add_filter('wp_kses_force_legacy_parser', $parser_filter, PHP_INT_MAX);
+        try {
+            $response = $this->run_import_chunk($series_id);
+        } finally {
+            remove_filter('wp_kses_force_legacy_parser', $parser_filter, PHP_INT_MAX);
+        }
+
+        $this->assertSame('success', $response['status']);
+        $this->assertTrue(current_user_can('unfiltered_html'));
+
+        $expected_fields = [
+            'data_title'        => 'Plain title',
+            'data_subtitle'     => 'Plain subtitle',
+            'data_author'       => 'Plain author',
+            'data_description'  => 'Plain description',
+            'data_category'     => 'Plain category',
+            'data_subcategory'  => 'Plain subcategory',
+            'data_owner_name'   => 'Plain owner',
+            'data_owner_email'  => 'owner@example.com',
+            'data_language'     => 'en-US',
+            'data_copyright'    => 'Plain copyright',
+        ];
+        foreach ($expected_fields as $option => $expected) {
+            $value = ssp_get_option($option, '', $series_id);
+            $this->assertSame($expected, $value, $option);
+            $this->assertStringNotContainsString('<', $value, $option);
+            $this->assertStringNotContainsString('>', $value, $option);
+        }
+
+        $episodes = get_posts(['post_type' => SSP_CPT_PODCAST, 'numberposts' => -1]);
+        $this->assertCount(1, $episodes);
+        $this->assertSame('Plain episode title', $episodes[0]->post_title);
+        $this->assertStringContainsString('<p>Keep  text field</p>', $episodes[0]->post_content);
+        $this->assertStringContainsString('<p>Content after comment</p><p>More content</p>', $episodes[0]->post_content);
+        $this->assertStringContainsString('<p>Keep  excerpt field</p>', $episodes[0]->post_excerpt);
+        $this->assertStringContainsString('<p>Excerpt after comment</p><p>More excerpt</p>', $episodes[0]->post_excerpt);
+        $this->assertStringNotContainsString('.unclosed-content { color: blue; }', $episodes[0]->post_content);
+        $this->assertStringNotContainsString('.unclosed-excerpt { color: blue; }', $episodes[0]->post_excerpt);
+    }
+
+    public function kses_parser_provider()
+    {
+        return [
+            'legacy parser'   => [true],
+            'HTML API parser' => [false],
+        ];
+    }
+
+    /**
+     * Imported episode markup can be extended through the documented filter.
+     */
+    public function testImportAllowedHtmlFilterCanKeepAdditionalMarkup()
+    {
+        $item = simplexml_load_string(
+            $this->build_custom_feed_xml(
+                '<title>Markup Test</title>',
+                '<item><title>Episode</title><content:encoded><![CDATA[<p>Content</p><style>.example { color: red; }</style><iframe src="https://example.com/frame">Frame</iframe>]]></content:encoded><itunes:subtitle><![CDATA[<p>Excerpt</p><style>.example { color: red; }</style><iframe src="https://example.com/frame">Frame</iframe>]]></itunes:subtitle></item>'
+            )
+        )->channel->item[0];
+        $handler = new RSS_Import_Handler(
+            [
+                'import_rss_feed'  => self::FEED_URL,
+                'import_post_type' => SSP_CPT_PODCAST,
+                'import_series'    => $this->create_series('Markup Test'),
+            ],
+            ssp_get_service('castos_handler')
+        );
+
+        $without_filter = $handler->get_post_data($item);
+        $this->assertStringNotContainsString('<iframe', $without_filter['post_content']);
+        $this->assertStringNotContainsString('<iframe', $without_filter['post_excerpt']);
+
+        $allow_markup = function ($allowed_html) {
+            $allowed_html['iframe'] = ['src' => true];
+            $allowed_html['style']  = [];
+
+            return $allowed_html;
+        };
+        add_filter('ssp_import_allowed_html', $allow_markup);
+        try {
+            $with_filter = $handler->get_post_data($item);
+        } finally {
+            remove_filter('ssp_import_allowed_html', $allow_markup);
+        }
+
+        $this->assertStringContainsString('<style>', $with_filter['post_content']);
+        $this->assertStringContainsString('.example { color: red; }', $with_filter['post_content']);
+        $this->assertStringContainsString('<iframe', $with_filter['post_content']);
+        $this->assertStringContainsString('src="https://example.com/frame"', $with_filter['post_content']);
+        $this->assertStringContainsString('<style>', $with_filter['post_excerpt']);
+        $this->assertStringContainsString('<iframe', $with_filter['post_excerpt']);
+        $after_filter = $handler->get_post_data($item);
+        $this->assertStringNotContainsString('<style', $after_filter['post_content']);
+        $this->assertStringNotContainsString('.example', $after_filter['post_content']);
+        $this->assertStringNotContainsString('<iframe', $after_filter['post_content']);
+        $this->assertStringNotContainsString('<style', $after_filter['post_excerpt']);
+        $this->assertStringNotContainsString('<iframe', $after_filter['post_excerpt']);
+    }
+
+    /**
+     * Slashed post input is stored plainly, and the import response keeps the title plain.
+     */
+    public function testImportPreservesBackslashesInStoredPostDataAndResponse()
+    {
+        $title   = 'Episode \\path';
+        $content = '<p>Content \\path</p>';
+        $excerpt = '<p>Excerpt \\path</p>';
+        $guid    = 'backslash-\\path';
+        $channel = '<title>Backslash Test</title>';
+        $item    = '<item>' .
+            '<title><![CDATA[' . $title . ']]></title>' .
+            '<content:encoded><![CDATA[' . $content . ']]></content:encoded>' .
+            '<itunes:subtitle><![CDATA[' . $excerpt . ']]></itunes:subtitle>' .
+            '<guid isPermaLink="false">' . $guid . '</guid>' .
+            '<enclosure url="https://example.com/backslash.mp3" length="1000" type="audio/mpeg"/>' .
+            '</item>';
+        $this->feed_xml = $this->build_custom_feed_xml($channel, $item);
+        $series_id      = $this->create_series('Backslash Test');
+
+        $response = $this->run_import_chunk($series_id);
+
+        $this->assertSame('success', $response['status']);
+        $this->assertSame([$title], $response['episodes']);
+        $episodes = get_posts(['post_type' => SSP_CPT_PODCAST, 'numberposts' => -1]);
+        $this->assertCount(1, $episodes);
+        $this->assertSame($title, $episodes[0]->post_title);
+        $this->assertSame($content, $episodes[0]->post_content);
+        $this->assertSame($excerpt, $episodes[0]->post_excerpt);
+        $this->assertSame($guid, get_post_meta($episodes[0]->ID, 'ssp_original_guid', true));
+        $this->assertSame($guid, get_post_meta($episodes[0]->ID, 'ssp_episode_guid', true));
+    }
+
+    /**
+     * Enclosures and image requests use cleaned URLs, including URI template braces.
+     */
+    public function testImportSanitizesEnclosureAndImageUrls()
+    {
+        $show_image    = 'https://images.example.com/show/{cover}.jpg';
+        $episode_image = 'https://images.example.com/episode/{art}.jpg';
+        $channel       = '<title>URL Test</title><itunes:image href="' . $show_image . '"/>';
+        $items         = [
+            '<item><title>Brace enclosure</title><guid>brace-guid</guid><itunes:image href="' . $episode_image . '"/><enclosure url=" https://episodes.example.com/audio/{episode}.mp3?token=%2F&amp;signature=%3D " length="1000" type="audio/mpeg"/></item>',
+            '<item><title>Unsupported enclosure</title><guid>unsupported-guid</guid><enclosure url="unsupported://example.com/audio.mp3" length="1000" type="audio/mpeg"/></item>',
+            '<item><title>Angle enclosure</title><guid>angle-guid</guid><enclosure url="https://episodes.example.com/audio&lt;1&gt;.mp3" length="1000" type="audio/mpeg"/></item>',
+        ];
+        $this->feed_xml = $this->build_custom_feed_xml($channel, $items);
+        $series_id      = $this->create_series('URL Test');
+
+        $response = $this->run_import_chunk($series_id);
+
+        $this->assertSame('success', $response['status']);
+        $episodes = get_posts([
+            'post_type'   => SSP_CPT_PODCAST,
+            'numberposts' => -1,
+            'orderby'     => 'ID',
+            'order'       => 'ASC',
+        ]);
+        $this->assertCount(3, $episodes);
+        $this->assertSame(
+            'https://episodes.example.com/audio/%7Bepisode%7D.mp3?token=%2F&signature=%3D',
+            get_post_meta($episodes[0]->ID, 'audio_file', true)
+        );
+        $this->assertSame('', get_post_meta($episodes[1]->ID, 'audio_file', true));
+        $this->assertSame('https://episodes.example.com/audio%3C1%3E.mp3', get_post_meta($episodes[2]->ID, 'audio_file', true));
+        $this->assertContains('https://images.example.com/show/%7Bcover%7D.jpg', $this->requested_urls);
+        $this->assertContains('https://images.example.com/episode/%7Bart%7D.jpg', $this->requested_urls);
+    }
+
+    /**
+     * Supported show types are normalized; other values do not replace the current setting.
+     *
+     * @dataProvider consume_order_provider
+     */
+    public function testImportNormalizesShowType($feed_type, $existing, $expected)
+    {
+        $this->feed_xml = $this->build_custom_feed_xml(
+            '<title>Show Type Test</title><itunes:type><![CDATA[' . $feed_type . ']]></itunes:type>',
+            '<item><title>Episode</title><guid>show-type-guid</guid><enclosure url="https://example.com/show-type.mp3" length="1000" type="audio/mpeg"/></item>'
+        );
+        $series_id = $this->create_series('Show Type Test');
+        ssp_update_option('consume_order', $existing, $series_id);
+
+        $response = $this->run_import_chunk($series_id);
+
+        $this->assertSame('success', $response['status']);
+        $this->assertSame($expected, ssp_get_option('consume_order', '', $series_id));
+    }
+
+    public function consume_order_provider()
+    {
+        return [
+            'trimmed serial'  => [' Serial ', 'episodic', 'serial'],
+            'case insensitive episodic' => ['Episodic', 'serial', 'episodic'],
+            'unsupported value' => ['Other', 'serial', 'serial'],
+        ];
+    }
+
+    /**
+     * The feed request includes the expected request arguments.
+     */
+    public function testFeedRequestArguments()
+    {
+        $response = $this->run_import_chunk($this->create_series('Request Test'));
+
+        $this->assertSame('success', $response['status']);
+        $this->assertIsArray($this->feed_request_args);
+        $this->assertTrue($this->feed_request_args['reject_unsafe_urls']);
     }
 }

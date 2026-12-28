@@ -403,7 +403,9 @@ class Admin_Notifications_Handler implements Service {
 
 		$notices = $this->get_flash_notices();
 
-		$notices = array_merge( $notices, $this->get_constant_notices() );
+		if ( current_user_can( 'manage_podcast' ) ) {
+			$notices = array_merge( $notices, $this->get_constant_notices() );
+		}
 
 		if ( empty( $notices ) ) {
 			return;

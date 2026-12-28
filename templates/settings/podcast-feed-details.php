@@ -28,12 +28,22 @@
 					continue;
 				}
 				if ( 'image' === $field['type'] ) {
-					$value = sprintf( '<img src="%s" style="width: 100px;">', $value );
+					$value = sprintf( '<img src="%s" style="width: 100px;">', esc_url( $value ) );
 				}
 				?>
 				<tr>
 					<th><?php echo esc_html( $field['label'] ); ?>:</th>
-					<td><?php echo $value; ?></td>
+					<td>
+						<?php
+						if ( 'image' === $field['type'] ) {
+							echo $value; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Image URL is escaped above.
+						} elseif ( 'data_description' === $field['id'] ) {
+							echo wp_kses_post( $value );
+						} else {
+							echo esc_html( $value );
+						}
+						?>
+					</td>
 				</tr>
 			<?php endforeach; ?>
 		</table>

@@ -127,6 +127,31 @@ class Episode_Visibility_Query {
 	}
 
 	/**
+	 * Builds the condition for the episodes of the given post types that the current user may edit.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param string[] $post_types Post types.
+	 *
+	 * @return string Empty when the user may edit none of them.
+	 */
+	public function get_editable_condition( $post_types ) {
+		$statuses = get_post_stati( array(), 'objects' );
+		$clauses  = array();
+		foreach ( $post_types as $post_type ) {
+			$clause = $this->get_post_type_clause( $post_type, $statuses, 'edit', get_current_user_id() );
+			if ( null === $clause ) {
+				$clause = $this->get_in_clause( 'post_type', array( $post_type ) );
+			}
+			if ( '' !== $clause ) {
+				$clauses[] = $clause;
+			}
+		}
+
+		return $clauses ? '(' . implode( ' OR ', $clauses ) . ')' : '';
+	}
+
+	/**
 	 * Builds the condition for the episodes of one post type, in statuses that need rights, that the current
 	 * user may receive.
 	 *

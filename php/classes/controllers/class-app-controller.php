@@ -542,7 +542,7 @@ class App_Controller {
 			add_action( 'admin_init', array( $this, 'ignore_importing_existing_podcasts' ) );
 
 			// Filter Embed HTML Code
-			add_filter( 'embed_html', array( $this, 'ssp_filter_embed_code' ), 10, 1 );
+			add_filter( 'embed_html', array( $this, 'ssp_filter_embed_code' ), 10, 2 );
 		}
 
 		// Setup activation and deactivation hooks
@@ -550,7 +550,19 @@ class App_Controller {
 		register_deactivation_hook( $this->file, array( $this, 'deactivate' ) );
 	}
 
-	public function ssp_filter_embed_code( $code ) {
+	/**
+	 * Filter embed HTML for podcast posts.
+	 *
+	 * @param string $code Embed HTML.
+	 * @param mixed  $post Embedded post.
+	 *
+	 * @return string Filtered embed HTML.
+	 */
+	public function ssp_filter_embed_code( $code, $post = null ) {
+		if ( ! $post || ! in_array( get_post_type( $post ), ssp_post_types(), true ) ) {
+			return $code;
+		}
+
 		return str_replace( 'sandbox="allow-scripts"', 'sandbox="allow-scripts allow-same-origin"', $code );
 	}
 
@@ -875,6 +887,10 @@ class App_Controller {
 		}
 
 		check_admin_referer( 'ss_podcasting_import' );
+
+		if ( ! current_user_can( 'manage_podcast' ) ) {
+			return;
+		}
 
 		$submit = '';
 		if ( isset( $_POST['Submit'] ) ) {

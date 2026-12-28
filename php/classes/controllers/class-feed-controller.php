@@ -58,6 +58,13 @@ class Feed_Controller {
 	protected $episode_repository;
 
 	/**
+	 * Series ID of the feed being rendered.
+	 *
+	 * @var int
+	 */
+	protected $rendered_series_id = 0;
+
+	/**
 	 * Feed_Controller constructor.
 	 *
 	 * @param Feed_Handler       $feed_handler       Handler for feed operations.
@@ -221,7 +228,7 @@ class Feed_Controller {
 
 		$this->disable_polylang_queries();
 
-		do_action( 'ssp_before_feed' );
+		do_action( 'ssp_before_feed', $series_id );
 
 		$this->feed_handler->suppress_errors();
 
@@ -310,6 +317,10 @@ class Feed_Controller {
 
 		$home_url = $this->home_url;
 
+		if ( $this->feed_handler->is_membership_restricted_feed( $series_id ) ) {
+			nocache_headers();
+		}
+
 		$this->send_feed_headers();
 
 		// Load user feed template if it exists, otherwise use plugin template
@@ -320,6 +331,8 @@ class Feed_Controller {
 		$feed_controller = $this;
 
 		$feed_data = apply_filters( 'ssp_feed_data', get_defined_vars(), $series_id );
+
+		$this->rendered_series_id = (int) $series_id;
 
 		$feed = $this->renderer->fetch( $path, $feed_data );
 
@@ -362,6 +375,9 @@ class Feed_Controller {
 	 */
 	public function fetch_feed_item( $qry, $args, $series_id = 0 ) {
 
+		// Theme feed templates copied before 3.6.1 don't pass the series ID.
+		$series_id = $series_id ? $series_id : $this->rendered_series_id;
+
 		$author           = isset( $args['author'] ) ? $args['author'] : '';
 		$is_excerpt_mode  = isset( $args['is_excerpt_mode'] ) ? $args['is_excerpt_mode'] : '';
 		$pub_date_type    = isset( $args['pub_date_type'] ) ? $args['pub_date_type'] : '';
@@ -379,10 +395,16 @@ class Feed_Controller {
 			return '';
 		}
 
+		if ( ! $this->feed_handler->is_episode_allowed_in_feed( $post_id, $series_id ) ) {
+			return '';
+		}
+
 		// Audio file
 		$audio_file = $ss_podcasting->get_enclosure( $post_id );
 
-		if ( ssp_series_passthrough_required( $series_id ) && get_option( 'permalink_structure' ) ) {
+		// Podcast apps can't log in to WordPress, so members-only feeds link to the file itself.
+		$is_membership_feed = $this->feed_handler->is_membership_restricted_feed( $series_id );
+		if ( ! $is_membership_feed && ssp_series_passthrough_required( $series_id ) && get_option( 'permalink_structure' ) ) {
 			$enclosure = $ss_podcasting->get_episode_download_link( $post_id );
 		} else {
 			$enclosure = $audio_file;

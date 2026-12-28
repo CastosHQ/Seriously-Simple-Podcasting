@@ -53,10 +53,12 @@ class EpisodesRestControllerCastosAuthTest extends \Codeception\TestCase\WPTestC
 		$request   = $this->action_bound_request( 'GET', '/ssp/v1/episodes', array(), $timestamp, $nonce );
 
 		$this->assertTrue( Castos_Request_Authenticator::validate( $request, array() ) );
-		$timeout_option = '_transient_timeout_ssp_castos_nonce_' . md5( $nonce );
-		$timeout        = (int) get_option( $timeout_option );
-		$this->assertGreaterThanOrEqual( $timestamp + 5 * MINUTE_IN_SECONDS, $timeout );
-		$this->assertLessThanOrEqual( $timestamp + 5 * MINUTE_IN_SECONDS + 2, $timeout );
+		global $wpdb;
+		$name = 'ssp_castos_nonce_' . hash( 'sha256', $nonce );
+		$row  = $wpdb->get_row( $wpdb->prepare( "SELECT option_value, autoload FROM {$wpdb->options} WHERE option_name = %s", $name ) );
+		$this->assertNotNull( $row );
+		$this->assertSame( $timestamp + 5 * MINUTE_IN_SECONDS + 1, (int) $row->option_value );
+		$this->assertSame( 'no', $row->autoload );
 	}
 
 	/** An authenticated GET collection request with an empty body authenticates. */
@@ -322,6 +324,118 @@ class EpisodesRestControllerCastosAuthTest extends \Codeception\TestCase\WPTestC
 		$this->assertWPError( $second, 'Replayed nonce should be rejected' );
 	}
 
+	/** A stored claim alone rejects a replay, independent of an empty object cache. */
+	public function test_stored_nonce_rejected_without_object_cache_record() {
+		$this->with_nonce_table( 'normal', function ( $table ) {
+			global $wpdb;
+			$nonce = $this->nonce();
+			$name  = 'ssp_castos_nonce_' . hash( 'sha256', $nonce );
+			$this->assertSame( 1, $wpdb->insert( $table, array( 'option_name' => $name, 'option_value' => time() + 300, 'autoload' => 'no' ) ) );
+			$result = Castos_Request_Authenticator::validate( $this->action_bound_request( 'GET', self::ROUTE, array(), time(), $nonce ) );
+			$this->assertWPError( $result );
+			$this->assertSame( 'replayed_nonce', $result->get_error_code() );
+		} );
+	}
+
+	/** An insert failure accepts the request. */
+	public function test_failed_nonce_insert_accepts() {
+		$this->assert_nonce_storage_failure( 'insert' );
+	}
+
+	/** A failed count accepts the request. */
+	public function test_failed_nonce_count_accepts() {
+		$this->assert_nonce_storage_failure( 'count' );
+	}
+
+	/** An ignored insert into a damaged table accepts rather than treating it as a replay. */
+	public function test_ignored_nonce_insert_without_stored_row_accepts() {
+		$this->assert_nonce_storage_failure( 'ignored' );
+	}
+
+	/** A storage failure writes a sanitized SSP diagnostic in an isolated process. */
+	public function test_nonce_storage_failure_logs_without_request_secrets() {
+		$this->assert_isolated_storage_failure_log();
+	}
+
+	/** A stored nonce is rejected even when the database refuses the second insert. */
+	public function test_stored_nonce_rejected_when_insert_fails() {
+		$this->with_nonce_table( 'normal', function ( $table ) {
+			$nonce     = $this->nonce();
+			$timestamp = time();
+			$this->assertTrue( Castos_Request_Authenticator::validate( $this->action_bound_request( 'GET', self::ROUTE, array(), $timestamp, $nonce ) ) );
+			$result = $this->with_failed_nonce_query( '/^\s*INSERT\s+IGNORE\s+INTO\s+' . preg_quote( $table, '/' ) . '\b/i', function () use ( $timestamp, $nonce ) {
+				return Castos_Request_Authenticator::validate( $this->action_bound_request( 'GET', self::ROUTE, array(), $timestamp, $nonce ) );
+			} );
+			$this->assertWPError( $result );
+			$this->assertSame( 'replayed_nonce', $result->get_error_code() );
+		} );
+	}
+
+	/** A missing option-name index still rejects a sequential second use. */
+	public function test_nonce_reuse_rejected_without_unique_option_name_index() {
+		$this->with_nonce_table( 'nonunique', function ( $table ) {
+			global $wpdb;
+			$nonce     = $this->nonce();
+			$timestamp = time();
+			$this->assertTrue( Castos_Request_Authenticator::validate( $this->action_bound_request( 'GET', self::ROUTE, array(), $timestamp, $nonce ) ) );
+			$result = Castos_Request_Authenticator::validate( $this->action_bound_request( 'GET', self::ROUTE, array(), $timestamp, $nonce ) );
+			$this->assertWPError( $result );
+			$this->assertSame( 'replayed_nonce', $result->get_error_code() );
+			$name = 'ssp_castos_nonce_' . hash( 'sha256', $nonce );
+			$this->assertSame( 2, (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$table} WHERE option_name = %s", $name ) ) );
+		} );
+	}
+
+	/** Cleanup deletes at most 100 expired claims. */
+	public function test_nonce_cleanup_is_bounded() {
+		$this->with_nonce_table( 'normal', function ( $table ) {
+			global $wpdb;
+			$expired = array();
+			for ( $i = 0; $i < 101; ++$i ) {
+				$name = 'ssp_castos_nonce_' . hash( 'sha256', 'expired-' . $i );
+				$expired[] = $name;
+				$this->assertSame( 1, $wpdb->insert( $table, array( 'option_name' => $name, 'option_value' => time() - 60, 'autoload' => 'no' ) ) );
+			}
+			$this->assertTrue( Castos_Request_Authenticator::validate( $this->action_bound_request( 'GET', self::ROUTE, array(), time(), $this->nonce() ) ) );
+			$remaining = 0;
+			foreach ( $expired as $name ) {
+				$remaining += (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$table} WHERE option_name = %s", $name ) );
+			}
+			$this->assertSame( 1, $remaining );
+		} );
+	}
+
+	/** Cleanup preserves live claims and does not match unrelated option names through LIKE wildcards. */
+	public function test_nonce_cleanup_escapes_option_name_prefix() {
+		$this->with_nonce_table( 'normal', function ( $table ) {
+			global $wpdb;
+			$unrelated = 'sspXcastosXnonceXunrelated';
+			$expired = 'ssp_castos_nonce_' . hash( 'sha256', 'expired-prefix-check' );
+			$live = 'ssp_castos_nonce_' . hash( 'sha256', 'live-prefix-check' );
+			$this->assertSame( 1, $wpdb->insert( $table, array( 'option_name' => $live, 'option_value' => time() + 600, 'autoload' => 'no' ) ) );
+			foreach ( array( $unrelated, $expired ) as $name ) {
+				$this->assertSame( 1, $wpdb->insert( $table, array( 'option_name' => $name, 'option_value' => time() - 60, 'autoload' => 'no' ) ) );
+			}
+			$this->assertTrue( Castos_Request_Authenticator::validate( $this->action_bound_request( 'GET', self::ROUTE, array(), time(), $this->nonce() ) ) );
+			$this->assertSame( 0, (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$table} WHERE option_name = %s", $expired ) ) );
+			$this->assertSame( 1, (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$table} WHERE option_name = %s", $unrelated ) ) );
+			$this->assertSame( 1, (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$table} WHERE option_name = %s", $live ) ) );
+		} );
+	}
+
+	/** A cleanup database failure cannot reject an otherwise successful claim. */
+	public function test_failed_nonce_cleanup_still_accepts() {
+		$this->with_nonce_table( 'normal', function ( $table ) {
+			global $wpdb;
+			$name = 'ssp_castos_nonce_' . hash( 'sha256', 'expired-cleanup' );
+			$this->assertSame( 1, $wpdb->insert( $table, array( 'option_name' => $name, 'option_value' => time() - 60, 'autoload' => 'no' ) ) );
+			$result = $this->with_failed_nonce_query( '/^\s*DELETE\s+FROM\s+' . preg_quote( $table, '/' ) . '\b/i', function () {
+				return Castos_Request_Authenticator::validate( $this->action_bound_request( 'GET', self::ROUTE, array(), time(), $this->nonce() ) );
+			} );
+			$this->assertTrue( $result );
+		} );
+	}
+
 	/** A request without the X-Castos-Nonce header is rejected, even with an otherwise-valid action-bound signature. */
 	public function test_request_without_nonce_is_rejected() {
 		$body      = array( 'file' => array( 'id' => 1 ) );
@@ -544,6 +658,141 @@ class EpisodesRestControllerCastosAuthTest extends \Codeception\TestCase\WPTestC
 		$this->assertSame( array( 'publish', 'private' ), $captured['post_status'] );
 		$this->assertNotContains( 'page', (array) $captured['post_type'] );
 		$this->assertArrayNotHasKey( 'meta_query', $captured );
+	}
+
+	/** Run against a temporary options-like table without changing the real table's schema. */
+	private function with_nonce_table( $mode, $callback ) {
+		global $wpdb;
+		$table = 'ssp_nonce_test_' . bin2hex( random_bytes( 8 ) );
+		$id = 'option_id BIGINT UNSIGNED NOT NULL' . ( 'damaged' === $mode ? '' : ' AUTO_INCREMENT' );
+		$unique = 'nonunique' === $mode ? '' : ', UNIQUE KEY option_name (option_name)';
+		$old_options = $wpdb->options;
+		$old_suppress = $wpdb->suppress_errors( true );
+		$token_filter = function () { return self::TOKEN; };
+		try {
+			$this->assertNotFalse( $wpdb->query( "CREATE TEMPORARY TABLE {$table} ({$id}, option_name VARCHAR(191) NOT NULL, option_value LONGTEXT NOT NULL, autoload VARCHAR(20) NOT NULL, PRIMARY KEY (option_id){$unique})" ) );
+			if ( 'damaged' === $mode ) {
+				$this->assertSame( 1, $wpdb->query( "INSERT INTO {$table} (option_id, option_name, option_value, autoload) VALUES (0, 'occupied', '0', 'no')" ) );
+			}
+			add_filter( 'pre_option_ss_podcasting_podmotor_account_api_token', $token_filter );
+			$wpdb->options = $table;
+			$callback( $table );
+		} finally {
+			$wpdb->options = $old_options;
+			remove_filter( 'pre_option_ss_podcasting_podmotor_account_api_token', $token_filter );
+			$wpdb->query( "DROP TEMPORARY TABLE IF EXISTS {$table}" );
+			$wpdb->suppress_errors( $old_suppress );
+		}
+	}
+
+	/** Replace a matching query with a failing query and confirm it was intercepted. */
+	private function with_failed_nonce_query( $pattern, $callback ) {
+		$failed = false;
+		$filter = function ( $query ) use ( $pattern, &$failed ) {
+			if ( preg_match( $pattern, $query ) ) {
+				$failed = true;
+				return 'SELECT * FROM ssp_nonce_test_missing_table';
+			}
+			return $query;
+		};
+		add_filter( 'query', $filter );
+		try {
+			$result = $callback();
+		} finally {
+			remove_filter( 'query', $filter );
+		}
+		$this->assertTrue( $failed, 'The intended query must actually fail.' );
+		return $result;
+	}
+
+	/** Check that each real database failure accepts the request. */
+	private function assert_nonce_storage_failure( $failure ) {
+		$this->with_nonce_table( 'ignored' === $failure ? 'damaged' : 'normal', function ( $table ) use ( $failure ) {
+			global $wpdb;
+			$nonce = $this->nonce();
+			$request = $this->action_bound_request( 'GET', self::ROUTE, array(), time(), $nonce );
+			$validate = function () use ( $request ) {
+				return Castos_Request_Authenticator::validate( $request );
+			};
+			if ( 'ignored' === $failure ) {
+				$result = $validate();
+				$name = 'ssp_castos_nonce_' . hash( 'sha256', $nonce );
+				$this->assertSame( 0, (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$table} WHERE option_name = %s", $name ) ) );
+			} else {
+				$prefix = 'insert' === $failure ? 'INSERT\s+IGNORE\s+INTO' : 'SELECT\s+COUNT\s*\(\s*\*\s*\)\s+FROM';
+				$result = $this->with_failed_nonce_query( '/^\s*' . $prefix . '\s+' . preg_quote( $table, '/' ) . '\b/i', $validate );
+			}
+			$this->assertTrue( $result );
+		} );
+	}
+
+	/** The child loads the real authenticator and logger with a controlled failing database. */
+	private function assert_isolated_storage_failure_log() {
+		$script = <<<'PHP'
+$root = $argv[1];
+$dir = $argv[2];
+define('ABSPATH', $dir . '/');
+define('SSP_PLUGIN_PATH', $dir . '/');
+define('SSP_PLUGIN_URL', 'http://example.test/');
+define('SSP_DEBUG', true);
+define('MINUTE_IN_SECONDS', 60);
+require $root . '/php/classes/traits/trait-logger.php';
+require $root . '/php/classes/helpers/class-log-helper.php';
+require $root . '/php/classes/rest/class-castos-request-authenticator.php';
+function ssp_get_option($key) { return 'secret-api-token'; }
+function home_url() { return 'http://example.test'; }
+function wp_parse_url($url, $component) { return parse_url($url, $component); }
+function rest_get_url_prefix() { return 'wp-json'; }
+class TestDatabase {
+    public $options = 'test_options';
+    public function prepare($query, ...$args) { return $query; }
+    public function query($query) { return false; }
+    public function get_var($query) { return '0'; }
+}
+class TestRequest {
+    public $headers;
+    public function get_header($name) { return $this->headers[$name] ?? ''; }
+    public function get_method() { return 'GET'; }
+    public function get_route() { return '/ssp/v1/episodes/123'; }
+    public function get_query_params() { return array(); }
+}
+$wpdb = new TestDatabase();
+$nonce = 'private-nonce-' . bin2hex(random_bytes(16));
+$timestamp = time();
+$message = implode("\n", array('GET', '/wp-json/ssp/v1/episodes/123', '', '[]', $timestamp, $nonce));
+$signature = hash_hmac('sha256', $message, 'secret-api-token');
+$request = new TestRequest();
+$request->headers = array('X-Castos-Nonce' => $nonce, 'X-Castos-Timestamp' => $timestamp, 'X-Castos-Signature' => $signature);
+$result = SeriouslySimplePodcasting\Rest\Castos_Request_Authenticator::validate($request);
+$path = $dir . '/log/ssp.log.' . date('d-m-y') . '.txt';
+echo json_encode(array('accepted' => $result === true, 'nonce' => $nonce, 'signature' => $signature, 'log' => is_file($path) ? file_get_contents($path) : ''));
+PHP;
+		$dir = sys_get_temp_dir() . '/ssp-nonce-test-' . bin2hex( random_bytes( 16 ) );
+		$this->assertTrue( mkdir( $dir, 0700 ) );
+		try {
+			$process = proc_open( array( PHP_BINARY, '-r', $script, dirname( __DIR__, 2 ), $dir ), array( 1 => array( 'pipe', 'w' ), 2 => array( 'pipe', 'w' ) ), $pipes );
+			$this->assertIsResource( $process, 'PHP subprocess must start to verify logging.' );
+			$output = stream_get_contents( $pipes[1] );
+			$error = stream_get_contents( $pipes[2] );
+			fclose( $pipes[1] );
+			fclose( $pipes[2] );
+			$this->assertSame( 0, proc_close( $process ), $error );
+			$data = json_decode( $output, true );
+			$this->assertIsArray( $data, $error . $output );
+			$this->assertTrue( $data['accepted'] );
+			$this->assertNotSame( '', trim( $data['log'] ), 'A storage failure must be logged.' );
+			$this->assertStringContainsString( 'nonce', strtolower( $data['log'] ) );
+			$this->assertStringNotContainsString( $data['nonce'], $data['log'] );
+			$this->assertStringNotContainsString( $data['signature'], $data['log'] );
+		} finally {
+			foreach ( glob( $dir . '/log/ssp.log.*.txt' ) ?: array() as $file ) {
+				unlink( $file );
+			}
+			if ( is_dir( $dir . '/log' ) ) {
+				rmdir( $dir . '/log' );
+			}
+			rmdir( $dir );
+		}
 	}
 
 	private function get_items_by_id( $response ) {

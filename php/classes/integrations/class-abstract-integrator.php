@@ -70,6 +70,13 @@ abstract class Abstract_Integrator {
 	 */
 	const EVENT_REVOKE_SUBSCRIBERS = 'ssp_event_revoke_subscribers';
 
+	/*
+	 * Each integration defines SERIES_LEVELS_OPTION: the option with the levels or courses of a series, where %s is
+	 * the series ID. It has no default here, so that an integration without it fails instead of protecting nothing.
+	 */
+
+	/** Whether access to one restricted series of an episode is enough. If not, the user needs access to all of them. */
+	const ANY_SERIES_GRANTS_ACCESS = false;
 
 	/**
 	 * Series podcasts mapping.
@@ -166,6 +173,334 @@ abstract class Abstract_Integrator {
 	 */
 	protected function get_series() {
 		return get_terms( ssp_series_taxonomy(), array( 'hide_empty' => false ) );
+	}
+
+	/**
+	 * Gets the stored keys of the levels or courses required by a series, for example lvl_5 or course_5.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param int $series_id Series ID.
+	 * @return string[]
+	 */
+	protected function get_series_level_keys( $series_id ) {
+		return array_filter( (array) ssp_get_option( sprintf( static::SERIES_LEVELS_OPTION, $series_id ), array() ) );
+	}
+
+	/**
+	 * Gets the membership level or course IDs required by a series.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param int $series_id Series ID.
+	 * @return int[]
+	 */
+	protected function get_series_level_ids( $series_id ) {
+		$level_ids = array();
+		foreach ( $this->get_series_level_keys( $series_id ) as $key ) {
+			$level_ids[] = (int) preg_replace( '/^\D+/', '', $key );
+		}
+		return array_filter( $level_ids );
+	}
+
+	/**
+	 * Gets the membership level or course IDs required by any of the series.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param \WP_Term[] $series Series terms.
+	 * @return int[]
+	 */
+	protected function get_combined_level_ids( $series ) {
+		$level_ids = array();
+		foreach ( $series as $term ) {
+			$level_ids = array_merge( $level_ids, $this->get_series_level_ids( $term->term_id ) );
+		}
+		return $level_ids;
+	}
+
+	/**
+	 * Gets the IDs of the user's active membership levels.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param int $user_id User ID.
+	 * @return int[]
+	 */
+	protected function get_user_level_ids( $user_id ) {
+		return array();
+	}
+
+	/**
+	 * Checks whether a user meets the required levels or courses.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param \WP_User $user   User to check.
+	 * @param array    $levels Required level or course IDs.
+	 * @return bool
+	 */
+	protected function has_access( $user, $levels ) {
+		// Check the levels as the requirements of a single series.
+		return empty( $levels ) || $this->allowed_series( $user, array( $levels ) );
+	}
+
+	/**
+	 * Registers the membership checks.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @return void
+	 */
+	protected function protect_private_series() {
+		add_filter( 'ssp_can_access_episode', array( $this, 'filter_episode_access' ), 10, 2 );
+		add_filter( 'ssp_membership_query_rules', array( $this, 'add_membership_query_rule' ), 10, 3 );
+		add_filter( 'ssp_series_has_membership_requirements', array( $this, 'series_has_requirements' ), 10, 2 );
+		add_filter( 'ssp_episode_has_membership_restrictions', array( $this, 'episode_has_membership_restrictions' ), 10, 2 );
+
+		if ( ! is_admin() || ssp_is_ajax() ) {
+			add_action( 'ssp_before_feed', array( $this, 'protect_feed_access' ) );
+			$this->register_frontend_hooks();
+		}
+	}
+
+	/**
+	 * Registers the integration's own hooks for requests outside wp-admin.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @return void
+	 */
+	protected function register_frontend_hooks() {
+	}
+
+	/**
+	 * Refuses an episode when the user doesn't meet its membership requirements. Never grants access.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param bool     $access  Existing access decision.
+	 * @param \WP_Post $episode Episode post.
+	 * @return bool
+	 */
+	public function filter_episode_access( $access, $episode ) {
+		return $access && $this->can_access_episode( $episode );
+	}
+
+	/**
+	 * Checks whether the current user meets the membership requirements of an episode's series.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param \WP_Post $episode Episode post.
+	 * @return bool
+	 */
+	protected function can_access_episode( $episode ) {
+		$requirements = $this->series_requirements( $this->get_episode_series( $episode->ID ) );
+		if ( ! $requirements ) {
+			return true;
+		}
+
+		$allowed = count( $this->allowed_series( wp_get_current_user(), $requirements ) );
+		return static::ANY_SERIES_GRANTS_ACCESS ? $allowed > 0 : count( $requirements ) === $allowed;
+	}
+
+	/**
+	 * Reports whether the membership plugin restricts an episode.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param bool     $restricted Existing decision.
+	 * @param \WP_Post $episode    Episode post.
+	 * @return bool
+	 */
+	public function episode_has_membership_restrictions( $restricted, $episode ) {
+		return $restricted || $this->is_episode_restricted( $episode );
+	}
+
+	/**
+	 * Checks whether the membership plugin itself restricts an episode, whoever asks.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param \WP_Post $episode Episode post.
+	 * @return bool
+	 */
+	abstract protected function is_episode_restricted( $episode );
+
+	/**
+	 * Reports whether a series has membership requirements.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param bool $restricted Existing decision.
+	 * @param int  $series_id  Series ID.
+	 * @return bool
+	 */
+	public function series_has_requirements( $restricted, $series_id ) {
+		return $restricted || $this->get_series_level_ids( $series_id );
+	}
+
+	/**
+	 * Adds the series whose episodes the user can't see in lists.
+	 *
+	 * An episode is left out when it is in a denied series. If access to any series is enough, an allowed one brings it back.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param array    $rules  Existing rules.
+	 * @param array    $series Series terms.
+	 * @param \WP_User $user   Current user.
+	 * @return array
+	 */
+	public function add_membership_query_rule( $rules, $series, $user ) {
+		$requirements = $this->series_requirements( $series );
+		$allowed      = $this->allowed_series( $user, $requirements );
+		$denied       = array_diff( array_keys( $requirements ), $allowed );
+		if ( ! $denied ) {
+			return $rules;
+		}
+
+		$rules[] = array(
+			'denied'  => $denied,
+			'allowed' => static::ANY_SERIES_GRANTS_ACCESS ? $allowed : array(),
+		);
+		return $rules;
+	}
+
+	/**
+	 * Collects membership requirements for series.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param array $series Series terms.
+	 * @return array
+	 */
+	protected function series_requirements( $series ) {
+		$requirements = array();
+		foreach ( $series as $term ) {
+			$levels = $this->get_series_level_ids( $term->term_id );
+			if ( $levels ) {
+				$requirements[ (int) $term->term_id ] = $levels;
+			}
+		}
+		return $requirements;
+	}
+
+	/**
+	 * Finds the series the user can access, with one membership lookup for all of them.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param \WP_User $user         User to check.
+	 * @param array    $requirements Series IDs and required levels.
+	 * @return array
+	 */
+	protected function allowed_series( $user, $requirements ) {
+		if ( ! $requirements || empty( $user->ID ) ) {
+			return array();
+		}
+
+		$user_level_ids = $this->get_user_level_ids( $user->ID );
+		$allowed        = array();
+		foreach ( $requirements as $series_id => $levels ) {
+			if ( array_intersect( $user_level_ids, $levels ) ) {
+				$allowed[] = $series_id;
+			}
+		}
+		return $allowed;
+	}
+
+	/**
+	 * Refuses the current feed when the user doesn't meet its series' requirements.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param int|null $series_id Feed series ID, if the caller knows it.
+	 * @return void
+	 */
+	public function protect_feed_access( $series_id = null ) {
+		if ( ! $series_id ) {
+			$slug      = $this->feed_handler->get_series_slug();
+			$series_id = $slug ? $this->feed_handler->get_series_id( $slug ) : ssp_get_default_series_id();
+		}
+
+		$levels = $this->get_series_level_ids( $series_id );
+		if ( ! $this->has_access( wp_get_current_user(), $levels ) ) {
+			$this->feed_handler->render_feed_no_access( $series_id, $this->feed_no_access_message( $levels ) );
+			exit();
+		}
+	}
+
+	/**
+	 * Returns the message for a restricted feed.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param array $levels Required levels.
+	 * @return string
+	 */
+	protected function feed_no_access_message( $levels ) {
+		return __( 'This content is Private. To access this podcast, contact the site owner.', 'seriously-simple-podcasting' );
+	}
+
+	/**
+	 * Builds the settings field of each series.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param array  $series      Series terms.
+	 * @param array  $options     Available levels or courses.
+	 * @param string $description Field description.
+	 * @param bool   $show_empty  Whether to show fields with nothing to select.
+	 * @return array
+	 */
+	protected function membership_settings_fields( $series, $options, $description, $show_empty = false ) {
+		$fields = array();
+		foreach ( $series as $term ) {
+			$id     = sprintf( static::SERIES_LEVELS_OPTION, $term->term_id );
+			$stored = $this->get_series_level_keys( $term->term_id );
+			if ( ! $show_empty && ! $options && ! $stored ) {
+				continue;
+			}
+
+			$field = array(
+				'id'          => $id,
+				'label'       => $term->name,
+				'type'        => 'select2_multi',
+				'options'     => $this->add_stored_options( $options, $stored ),
+				'description' => $description,
+			);
+
+			if ( ! $this->is_series_protected_in_castos( $term->term_id ) ) {
+				if ( $stored ) {
+					$field['description'] .= ' ' . __( 'This podcast is not private in Castos, or its status could not be checked. The selected requirements still apply.', 'seriously-simple-podcasting' );
+				} else {
+					$field['type']        = 'info';
+					$field['description'] = __( 'Please first make this podcast private in your Castos dashboard', 'seriously-simple-podcasting' );
+				}
+			}
+
+			$fields[] = $field;
+		}
+		return $fields;
+	}
+
+	/**
+	 * Keeps stored levels or courses selectable when they are no longer available, so saving doesn't drop them.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param array $options Available levels or courses.
+	 * @param array $stored  Stored option keys.
+	 * @return array
+	 */
+	protected function add_stored_options( $options, $stored ) {
+		foreach ( array_diff( $stored, array_keys( $options ) ) as $key ) {
+			/* translators: %s: saved membership level or course identifier. */
+			$options[ $key ] = sprintf( __( 'Unavailable option: %s', 'seriously-simple-podcasting' ), esc_html( $key ) );
+		}
+		return $options;
 	}
 
 	/**
@@ -677,6 +1012,38 @@ abstract class Abstract_Integrator {
 	 */
 	protected function get_successfully_finished_notice() {
 		return __( 'Subscribers data successfully synchronized!', 'seriously-simple-podcasting' );
+	}
+
+	/**
+	 * Gets Castos podcast by SSP series ID.
+	 *
+	 * @since 3.4.1
+	 *
+	 * @param int $series_id Series ID.
+	 *
+	 * @return array
+	 */
+	public function get_castos_podcast_by_series_id( $series_id ) {
+		foreach ( $this->get_castos_podcasts() as $podcast ) {
+			if ( isset( $podcast['series_id'] ) && $series_id === $podcast['series_id'] ) {
+				return $podcast;
+			}
+		}
+
+		return array();
+	}
+
+	/**
+	 * Checks whether a series is private in Castos.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param int $series_id Series ID.
+	 * @return bool
+	 */
+	protected function is_series_protected_in_castos( $series_id ) {
+		$podcast = $this->get_castos_podcast_by_series_id( $series_id );
+		return $podcast && $podcast['is_feed_protected'];
 	}
 
 	/**

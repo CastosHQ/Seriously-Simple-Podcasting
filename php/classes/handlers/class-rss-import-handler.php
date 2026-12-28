@@ -214,6 +214,42 @@ class RSS_Import_Handler {
 	}
 
 	/**
+	 * Sanitizes plain text from a feed without interpreting percent sequences.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param string $text           Feed text.
+	 * @param bool   $preserve_lines Whether line breaks should be preserved.
+	 *
+	 * @return string
+	 */
+	protected static function sanitize_import_text( $text, $preserve_lines = false ) {
+		$text = preg_replace( '/<(?!(?:\/?[a-zA-Z]|[!?]))/', '&lt;', (string) $text );
+		$text = wp_pre_kses_less_than( $text );
+
+		return wp_strip_all_tags( $text, ! $preserve_lines );
+	}
+
+	/**
+	 * Sanitizes a URL from a feed while preserving braces and angle brackets.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param string $url Feed URL.
+	 *
+	 * @return string
+	 */
+	public static function sanitize_import_url( $url ) {
+		return esc_url_raw(
+			str_replace(
+				array( '{', '}', '<', '>' ),
+				array( '%7B', '%7D', '%3C', '%3E' ),
+				trim( (string) $url )
+			)
+		);
+	}
+
+	/**
 	 * Whether an RSS import is actively running — an import request ran within
 	 * the last IMPORTING_TTL seconds and the import has not completed or been
 	 * reset since. Self-expiring, so an abandoned import cannot keep
@@ -277,7 +313,7 @@ class RSS_Import_Handler {
 	 * Load the xml feed url into the feed_object
 	 */
 	public function load_rss_feed() {
-		$wp_remote_content = wp_remote_get( $this->rss_feed );
+		$wp_remote_content = wp_safe_remote_get( $this->rss_feed );
 
 		if ( is_wp_error( $wp_remote_content ) || empty( $wp_remote_content['body'] ) ) {
 			$error = sprintf(
@@ -491,7 +527,7 @@ class RSS_Import_Handler {
 	 */
 	public static function podcast_name_from_feed( $feed_object, $feed_url ) {
 		$title = isset( $feed_object->channel->title )
-			? trim( (string) $feed_object->channel->title )
+			? self::sanitize_import_text( $feed_object->channel->title )
 			: '';
 
 		if ( '' !== $title ) {
@@ -539,17 +575,17 @@ class RSS_Import_Handler {
 		$series_id = $this->series;
 
 		if ( isset( $this->feed_object->channel->title ) ) {
-			ssp_update_option( 'data_title', (string) $this->feed_object->channel->title, $series_id );
+			ssp_update_option( 'data_title', self::sanitize_import_text( $this->feed_object->channel->title ), $series_id );
 		}
 
 		$itunes = $this->feed_object->channel->children( 'itunes', true );
 
 		if ( isset( $itunes->subtitle ) ) {
-			ssp_update_option( 'data_subtitle', (string) $itunes->subtitle, $series_id );
+			ssp_update_option( 'data_subtitle', self::sanitize_import_text( $itunes->subtitle ), $series_id );
 		}
 
 		if ( isset( $itunes->author ) ) {
-			ssp_update_option( 'data_author', (string) $itunes->author, $series_id );
+			ssp_update_option( 'data_author', self::sanitize_import_text( $itunes->author ), $series_id );
 		}
 
 		if ( isset( $itunes->category ) && is_iterable( $itunes->category ) ) {
@@ -560,7 +596,7 @@ class RSS_Import_Handler {
 				if ( isset( $category_item->attributes()->text ) ) {
 					ssp_update_option(
 						'data_category' . ( ( 1 === $i ) ? '' : $i ),
-						(string) $category_item->attributes()->text,
+						self::sanitize_import_text( $category_item->attributes()->text ),
 						$series_id
 					);
 				}
@@ -569,7 +605,7 @@ class RSS_Import_Handler {
 				if ( isset( $category_item->category ) && isset( $category_item->category->attributes()->text ) ) {
 					ssp_update_option(
 						'data_subcategory' . ( ( 1 === $i ) ? '' : $i ),
-						(string) $category_item->category->attributes()->text,
+						self::sanitize_import_text( $category_item->category->attributes()->text ),
 						$series_id
 					);
 				}
@@ -577,7 +613,7 @@ class RSS_Import_Handler {
 		}
 
 		if ( isset( $this->feed_object->channel->description ) ) {
-			ssp_update_option( 'data_description', (string) $this->feed_object->channel->description, $series_id );
+			ssp_update_option( 'data_description', self::sanitize_import_text( $this->feed_object->channel->description, true ), $series_id );
 		}
 
 		if ( isset( $itunes->image ) && isset( $itunes->image->attributes()->href ) ) {
@@ -585,23 +621,24 @@ class RSS_Import_Handler {
 		}
 
 		if ( isset( $itunes->owner->name ) ) {
-			ssp_update_option( 'data_owner_name', (string) $itunes->owner->name, $series_id );
+			ssp_update_option( 'data_owner_name', self::sanitize_import_text( $itunes->owner->name ), $series_id );
 		}
 
 		if ( isset( $itunes->owner->email ) ) {
-			ssp_update_option( 'data_owner_email', (string) $itunes->owner->email, $series_id );
+			ssp_update_option( 'data_owner_email', self::sanitize_import_text( $itunes->owner->email ), $series_id );
 		}
 
 		if ( isset( $this->feed_object->channel->language ) ) {
-			ssp_update_option( 'data_language', (string) $this->feed_object->channel->language, $series_id );
+			ssp_update_option( 'data_language', self::sanitize_import_text( $this->feed_object->channel->language ), $series_id );
 		}
 
 		if ( isset( $this->feed_object->channel->copyright ) ) {
-			ssp_update_option( 'data_copyright', (string) $this->feed_object->channel->copyright, $series_id );
+			ssp_update_option( 'data_copyright', self::sanitize_import_text( $this->feed_object->channel->copyright ), $series_id );
 		}
 
-		if ( isset( $itunes->type ) ) {
-			ssp_update_option( 'consume_order', (string) $itunes->type, $series_id );
+		$consume_order = isset( $itunes->type ) ? strtolower( trim( (string) $itunes->type ) ) : '';
+		if ( in_array( $consume_order, array( 'episodic', 'serial' ), true ) ) {
+			ssp_update_option( 'consume_order', $consume_order, $series_id );
 		}
 
 		// Get the podcast guid and use it as the podcast guid if it exists.
@@ -729,7 +766,7 @@ class RSS_Import_Handler {
 
 		// Add the post. Ask for a WP_Error: the default return of 0 is falsy but
 		// passes an is_wp_error() guard, which would carry post ID 0 downstream.
-		$post_id = wp_insert_post( $post_data, true );
+		$post_id = wp_insert_post( wp_slash( $post_data ), true );
 
 		/**
 		 * If an error occurring adding a post, continue the loop
@@ -786,6 +823,48 @@ class RSS_Import_Handler {
 	}
 
 	/**
+	 * Get the HTML allowed in imported episode content and excerpts.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @return array[] Allowed HTML elements and attributes.
+	 */
+	protected function get_import_allowed_html() {
+		$allowed_html = wp_kses_allowed_html( 'post' );
+
+		/**
+		 * Filters the HTML allowed in imported episode content and excerpts.
+		 *
+		 * @since 3.18.2
+		 *
+		 * @param array[] $allowed_html Allowed HTML elements and attributes.
+		 */
+		return apply_filters( 'ssp_import_allowed_html', $allowed_html );
+	}
+
+	/**
+	 * Removes disallowed style and script blocks before filtering imported HTML.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param string  $html         Imported HTML.
+	 * @param array[] $allowed_html Allowed HTML elements and attributes.
+	 *
+	 * @return string
+	 */
+	protected function sanitize_import_html( $html, $allowed_html ) {
+		foreach ( array( 'style', 'script' ) as $tag ) {
+			if ( isset( $allowed_html[ $tag ] ) ) {
+				continue;
+			}
+
+			$html = preg_replace( '#<!--.*?(?:-->|\z)(*SKIP)(*F)|<' . $tag . '\\b[^>]*>.*?(?:</' . $tag . '\\s*>|\z)#is', '', $html );
+		}
+
+		return wp_kses( $html, $allowed_html );
+	}
+
+	/**
 	 * Create post_data from RSS Feed item
 	 *
 	 * @param \SimpleXMLElement $item
@@ -794,10 +873,11 @@ class RSS_Import_Handler {
 	 */
 	public function get_post_data( $item ) {
 		$itunes                    = $item->children( 'http://www.itunes.com/dtds/podcast-1.0.dtd' );
+		$allowed_html              = $this->get_import_allowed_html();
 		$post_data                 = array();
-		$post_data['post_content'] = $this->get_item_post_content( $item, $itunes );
-		$post_data['post_excerpt'] = trim( (string) $itunes->subtitle );
-		$post_data['post_title']   = trim( (string) $item->title );
+		$post_data['post_content'] = $this->sanitize_import_html( $this->get_item_post_content( $item, $itunes ), $allowed_html );
+		$post_data['post_excerpt'] = $this->sanitize_import_html( trim( (string) $itunes->subtitle ), $allowed_html );
+		$post_data['post_title']   = self::sanitize_import_text( $item->title );
 		$post_data['post_status']  = 'publish';
 		$post_data['post_author']  = get_current_user_id();
 		$post_data['post_date']    = date( 'Y-m-d H:i:s', strtotime( (string) $item->pubDate ) ); //phpcs:ignore WordPress.NamingConventions
@@ -846,6 +926,7 @@ class RSS_Import_Handler {
 	 * @return bool
 	 */
 	protected function save_podcast_image( $image_url, $series_id ) {
+		$image_url = self::sanitize_import_url( $image_url );
 		if ( ! $image_url ) {
 			return false;
 		}
@@ -904,7 +985,7 @@ class RSS_Import_Handler {
 	 * @return string
 	 */
 	protected function get_enclosure_url( $item ) {
-		return (string) @$item->enclosure['url'];
+		return self::sanitize_import_url( (string) @$item->enclosure['url'] );
 	}
 
 	/**
@@ -923,6 +1004,6 @@ class RSS_Import_Handler {
 			$image_url = (string) @$item->children( 'googleplay', true )->image->attributes()->href;
 		}
 
-		return $image_url;
+		return self::sanitize_import_url( $image_url );
 	}
 }

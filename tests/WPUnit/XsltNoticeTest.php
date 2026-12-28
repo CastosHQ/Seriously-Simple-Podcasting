@@ -17,20 +17,24 @@ class XsltNoticeTest extends \Codeception\TestCase\WPTestCase {
 	private $original_screen;
 	private $original_get;
 	private $original_post;
+	private $original_request;
 	private $ajax_handler;
+	private $constant_notices_filter;
 
 	protected function setUp(): void {
 		parent::setUp();
 		global $current_screen;
 		$this->original_screen = $current_screen;
 		$this->original_user_id = get_current_user_id();
-		$this->original_get = $_GET;
-		$this->original_post = $_POST;
-		$_GET = array();
-		$_POST = array();
+		$this->original_get     = $_GET;
+		$this->original_post    = $_POST;
+		$this->original_request = $_REQUEST;
+		$_GET                   = array();
+		$_POST                  = array();
+		$_REQUEST               = array();
 		ssp_app()->get_service( 'cpt_podcast_handler' )->register_post_type();
 		set_current_screen( 'edit-' . SSP_CPT_PODCAST );
-		wp_set_current_user( $this->factory()->user->create( array( 'role' => 'administrator' ) ) );
+		$this->set_podcast_user( 'administrator', true );
 		$this->handler = new Admin_Notifications_Handler( null, new Renderer() );
 		delete_option( Admin_Notifications_Handler::CONSTANT_NOTICES_KEY );
 		delete_transient( Admin_Notifications_Handler::NOTICES_KEY );
@@ -39,8 +43,12 @@ class XsltNoticeTest extends \Codeception\TestCase\WPTestCase {
 	protected function tearDown(): void {
 		global $current_screen;
 		$current_screen = $this->original_screen;
-		$_GET = $this->original_get;
-		$_POST = $this->original_post;
+		$_GET           = $this->original_get;
+		$_POST          = $this->original_post;
+		$_REQUEST       = $this->original_request;
+		if ( $this->constant_notices_filter ) {
+			remove_filter( 'ssp_constant_notices', $this->constant_notices_filter );
+		}
 		$this->removeObjectHooks( $this->handler );
 		if ( $this->ajax_handler ) {
 			$this->removeObjectHooks( $this->ajax_handler );
@@ -97,14 +105,14 @@ class XsltNoticeTest extends \Codeception\TestCase\WPTestCase {
 	public function testRemovalIsSiteWideAndPersists(): void {
 		ssp_app()->get_service( 'upgrade_handler' )->run_upgrades( '3.17.0' );
 		$this->assertStringContainsString( 'Browsers are ending support', $this->renderNotices() );
-		wp_set_current_user( $this->factory()->user->create( array( 'role' => 'editor' ) ) );
+		$this->set_podcast_user( 'editor', true );
 		$this->assertStringContainsString( 'Browsers are ending support', $this->renderNotices() );
 		$this->assertTrue( $this->handler->remove_constant_notice( Upgrade_Handler::XSLT_NOTICE_KEY ) );
 		$this->assertArrayNotHasKey( Upgrade_Handler::XSLT_NOTICE_KEY, $this->handler->get_constant_notices() );
 		$this->assertSame( '', trim( $this->renderNotices() ) );
-		wp_set_current_user( $this->factory()->user->create( array( 'role' => 'editor' ) ) );
+		$this->set_podcast_user( 'editor', true );
 		$this->assertSame( '', trim( $this->renderNotices() ) );
-		wp_set_current_user( $this->factory()->user->create( array( 'role' => 'administrator' ) ) );
+		$this->set_podcast_user( 'administrator', true );
 		$this->assertSame( '', trim( $this->renderNotices() ) );
 	}
 
@@ -119,6 +127,8 @@ class XsltNoticeTest extends \Codeception\TestCase\WPTestCase {
 	}
 
 	public function testRenderedNoticeCanBeDismissedViaAjax(): void {
+		$this->set_podcast_user( 'podcast_editor', true );
+		$this->assertTrue( current_user_can( 'manage_podcast' ) );
 		ssp_app()->get_service( 'upgrade_handler' )->run_upgrades( '3.17.0' );
 		$attributes = $this->renderedNoticeAttributes();
 		$_POST = array( 'id' => $attributes['id'], 'nonce' => $attributes['nonce'] );
@@ -148,6 +158,51 @@ class XsltNoticeTest extends \Codeception\TestCase\WPTestCase {
 
 	public static function invalidAjaxNonces(): array {
 		return array( 'missing' => array( null ), 'invalid' => array( 'invalid' ) );
+	}
+
+	public function testAdminNoticesForPodcastEditors(): void {
+		$this->handler->add_constant_notice( 'A saved podcast update is available.', Admin_Notifications_Handler::INFO, 'saved-update' );
+		$this->add_filtered_notice();
+		$this->handler->add_flash_notice( 'A podcast update finished.', Admin_Notifications_Handler::SUCCESS );
+		$this->set_podcast_user( 'podcast_editor' );
+		$this->assertFalse( current_user_can( 'manage_podcast' ) );
+
+		$html = $this->renderNotices();
+
+		$this->assertStringContainsString( 'A podcast update finished.', $html );
+		$this->assertStringNotContainsString( 'A saved podcast update is available.', $html );
+		$this->assertStringNotContainsString( 'A filtered podcast update is available.', $html );
+		$this->assertSame( array(), $this->handler->get_flash_notices() );
+		$this->assertArrayHasKey( 'saved-update', get_option( Admin_Notifications_Handler::CONSTANT_NOTICES_KEY, array() ) );
+	}
+
+	public function testAdminNoticesForPodcastManagers(): void {
+		$this->handler->add_constant_notice( 'A saved podcast update is available.', Admin_Notifications_Handler::INFO, 'saved-update' );
+		$this->add_filtered_notice();
+		$this->handler->add_flash_notice( 'A podcast update finished.', Admin_Notifications_Handler::SUCCESS );
+		$this->set_podcast_user( 'podcast_editor', true );
+		$this->assertTrue( current_user_can( 'manage_podcast' ) );
+
+		$html = $this->renderNotices();
+
+		$this->assertStringContainsString( 'A saved podcast update is available.', $html );
+		$this->assertStringContainsString( 'A filtered podcast update is available.', $html );
+		$this->assertStringContainsString( 'A podcast update finished.', $html );
+	}
+
+	public function testNoticeDismissalForPodcastEditors(): void {
+		ssp_app()->get_service( 'upgrade_handler' )->run_upgrades( '3.17.0' );
+		$this->set_podcast_user( 'podcast_editor' );
+		$this->assertFalse( current_user_can( 'manage_podcast' ) );
+		$_POST = array(
+			'id'    => Upgrade_Handler::XSLT_NOTICE_KEY,
+			'nonce' => wp_create_nonce( 'notice-' . Upgrade_Handler::XSLT_NOTICE_KEY ),
+		);
+
+		$response = $this->dismissViaAjax();
+
+		$this->assertFalse( $response['success'] );
+		$this->assertArrayHasKey( Upgrade_Handler::XSLT_NOTICE_KEY, $this->handler->get_constant_notices() );
 	}
 
 	public function testNoticeAndAjaxHooksAreRegistered(): void {
@@ -200,6 +255,31 @@ class XsltNoticeTest extends \Codeception\TestCase\WPTestCase {
 		$response = json_decode( $output, true );
 		$this->assertIsArray( $response, 'Expected a JSON response: ' . $output );
 		return $response;
+	}
+
+	private function add_filtered_notice(): void {
+		$this->constant_notices_filter = static function ( $notices ) {
+			$notices['filtered-update'] = array(
+				'notice'      => 'A filtered podcast update is available.',
+				'type'        => Admin_Notifications_Handler::INFO,
+				'dismissible' => 'is-dismissible is-constant',
+			);
+
+			return $notices;
+		};
+		add_filter( 'ssp_constant_notices', $this->constant_notices_filter );
+	}
+
+	private function set_podcast_user( $role, $can_manage = false ): void {
+		if ( 'podcast_editor' === $role ) {
+			ssp_app()->get_service( 'roles_handler' )->add_podcast_editor_role();
+		}
+
+		$user = $this->factory()->user->create_and_get( array( 'role' => $role ) );
+		if ( $can_manage ) {
+			$user->add_cap( 'manage_podcast' );
+		}
+		wp_set_current_user( $user->ID );
 	}
 
 	private function removeObjectHooks( $object ): void {

@@ -6,6 +6,10 @@ use SeriouslySimplePodcasting\Integrations\Abstract_Integrator;
 
 class AbstractIntegratorTestDouble extends Abstract_Integrator {
 
+	protected function is_episode_restricted( $episode ) {
+		return false;
+	}
+
 	public function getUsersData( $user_ids ) {
 		return $this->get_users_data( $user_ids );
 	}

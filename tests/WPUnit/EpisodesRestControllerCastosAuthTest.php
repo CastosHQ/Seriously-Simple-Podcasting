@@ -371,6 +371,30 @@ class EpisodesRestControllerCastosAuthTest extends \Codeception\TestCase\WPTestC
 		} );
 	}
 
+	/** A stored nonce is rejected even when the count query fails. */
+	public function test_stored_nonce_rejected_when_count_fails() {
+		$this->with_nonce_table( 'normal', function ( $table ) {
+			$nonce     = $this->nonce();
+			$timestamp = time();
+			$this->assertTrue( Castos_Request_Authenticator::validate( $this->action_bound_request( 'GET', self::ROUTE, array(), $timestamp, $nonce ) ) );
+			$result = $this->with_failed_nonce_query( '/^\s*SELECT\s+COUNT\s*\(\s*\*\s*\)\s+FROM\s+' . preg_quote( $table, '/' ) . '\b/i', function () use ( $timestamp, $nonce ) {
+				return Castos_Request_Authenticator::validate( $this->action_bound_request( 'GET', self::ROUTE, array(), $timestamp, $nonce ) );
+			} );
+			$this->assertWPError( $result );
+			$this->assertSame( 'replayed_nonce', $result->get_error_code() );
+		} );
+	}
+
+	/** The request is accepted when both the insert and the count fail. */
+	public function test_failed_nonce_insert_and_count_accept() {
+		$this->with_nonce_table( 'normal', function ( $table ) {
+			$result = $this->with_failed_nonce_query( '/^\s*(?:INSERT\s+IGNORE\s+INTO|SELECT\s+COUNT\s*\(\s*\*\s*\)\s+FROM)\s+' . preg_quote( $table, '/' ) . '\b/i', function () {
+				return Castos_Request_Authenticator::validate( $this->action_bound_request( 'GET', self::ROUTE, array(), time(), $this->nonce() ) );
+			} );
+			$this->assertTrue( $result );
+		} );
+	}
+
 	/** A missing option-name index still rejects a sequential second use. */
 	public function test_nonce_reuse_rejected_without_unique_option_name_index() {
 		$this->with_nonce_table( 'nonunique', function ( $table ) {

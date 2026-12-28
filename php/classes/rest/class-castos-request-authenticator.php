@@ -145,6 +145,12 @@ class Castos_Request_Authenticator {
 		$inserted = self::insert_nonce_claim( $name, $expires );
 		$stored   = self::count_nonce_claims( $name );
 
+		// Without a count, only an ignored insert suggests that the nonce is already stored.
+		if ( null === $stored ) {
+			self::log_nonce_storage_failure();
+			return 0 !== $inserted;
+		}
+
 		// The insert failed, or a damaged table ignored it.
 		if ( 0 === $stored ) {
 			self::log_nonce_storage_failure();
@@ -193,13 +199,15 @@ class Castos_Request_Authenticator {
 	 *
 	 * @param string $name Option name of the claim.
 	 *
-	 * @return int Number of claims, 0 also on a database error.
+	 * @return int|null Number of claims, or null on a database error.
 	 */
 	private static function count_nonce_claims( $name ) {
 		global $wpdb;
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- The count must come from the database.
-		return (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->options} WHERE option_name = %s", $name ) );
+		$count = $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->options} WHERE option_name = %s", $name ) );
+
+		return null === $count ? null : (int) $count;
 	}
 
 	/**

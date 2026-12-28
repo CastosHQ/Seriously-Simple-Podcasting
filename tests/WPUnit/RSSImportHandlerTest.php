@@ -1235,6 +1235,39 @@ class RSSImportHandlerTest extends \Codeception\TestCase\WPTestCase
     }
 
     /**
+     * Text after a removed block is kept when the block mentions the other tag.
+     *
+     * @dataProvider nested_tag_text_provider
+     */
+    public function testImportKeepsTextAfterBlockThatMentionsAnotherTag($block)
+    {
+        $item = simplexml_load_string(
+            $this->build_custom_feed_xml(
+                '<title>Block Test</title>',
+                '<item><title>Episode</title><content:encoded><![CDATA[<p>Before</p>' . $block . '<p>Keep</p>]]></content:encoded></item>'
+            )
+        )->channel->item[0];
+        $handler = new RSS_Import_Handler(
+            [
+                'import_rss_feed'  => self::FEED_URL,
+                'import_post_type' => SSP_CPT_PODCAST,
+                'import_series'    => $this->create_series('Block Test'),
+            ],
+            ssp_get_service('castos_handler')
+        );
+
+        $this->assertSame('<p>Before</p><p>Keep</p>', $handler->get_post_data($item)['post_content']);
+    }
+
+    public function nested_tag_text_provider()
+    {
+        return [
+            'style in script' => ['<script>var tag = "<style>";</script>'],
+            'script in style' => ['<style>.a::after { content: "<script>"; }</style>'],
+        ];
+    }
+
+    /**
      * Imported episode markup can be extended through the documented filter.
      */
     public function testImportAllowedHtmlFilterCanKeepAdditionalMarkup()

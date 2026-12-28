@@ -853,12 +853,11 @@ class RSS_Import_Handler {
 	 * @return string
 	 */
 	protected function sanitize_import_html( $html, $allowed_html ) {
-		foreach ( array( 'style', 'script' ) as $tag ) {
-			if ( isset( $allowed_html[ $tag ] ) ) {
-				continue;
-			}
+		$tags = array_diff( array( 'style', 'script' ), array_keys( $allowed_html ) );
 
-			$html = preg_replace( '#<!--.*?(?:-->|\z)(*SKIP)(*F)|<' . $tag . '\\b[^>]*>.*?(?:</' . $tag . '\\s*>|\z)#is', '', $html );
+		if ( $tags ) {
+			// One pass in document order, so a tag name inside another block's text is not taken for a tag.
+			$html = preg_replace( '#<!--.*?(?:-->|\z)(*SKIP)(*F)|<(' . implode( '|', $tags ) . ')\b[^>]*>.*?(?:</\1\s*>|\z)#is', '', $html );
 		}
 
 		return wp_kses( $html, $allowed_html );

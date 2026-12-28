@@ -843,7 +843,9 @@ class RSS_Import_Handler {
 	}
 
 	/**
-	 * Removes disallowed style and script blocks before filtering imported HTML.
+	 * Removes complete disallowed style and script blocks before filtering imported HTML.
+	 *
+	 * Only keeps their text out of the show notes; wp_kses() does the filtering.
 	 *
 	 * @since 3.18.2
 	 *
@@ -853,18 +855,12 @@ class RSS_Import_Handler {
 	 * @return string
 	 */
 	protected function sanitize_import_html( $html, $allowed_html ) {
-		$tags = array_diff( array( 'style', 'script' ), array_keys( $allowed_html ) );
+		foreach ( array( 'style', 'script' ) as $tag ) {
+			if ( isset( $allowed_html[ $tag ] ) ) {
+				continue;
+			}
 
-		if ( $tags ) {
-			$names      = implode( '|', $tags );
-			$attributes = '(?:[^>"\']|"[^"]*"|\'[^\']*\')*+';
-			$comment    = '<!--.*?(?:-->|\z)';
-			$other_tag  = '</?(?!(?:' . $names . ')[\s/>])[a-z]' . $attributes;
-			$block      = '<(' . $names . ')(?=[\s/>])' . $attributes . '(?:>.*?(?:</\1\s*>|\z))?+';
-
-			// One pass in document order, so a tag name inside a comment, an attribute or another block is not taken for a tag.
-			// Unfinished tags match too, so malformed content is not scanned again from every tag.
-			$html = preg_replace( '#(?:' . $comment . '|' . $other_tag . ')(*SKIP)(*F)|' . $block . '#is', '', $html );
+			$html = preg_replace( '#<' . $tag . '\b[^>]*>.*?</' . $tag . '\s*>#is', '', $html );
 		}
 
 		return wp_kses( $html, $allowed_html );

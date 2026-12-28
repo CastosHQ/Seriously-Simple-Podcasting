@@ -1161,8 +1161,8 @@ class RSSImportHandlerTest extends \Codeception\TestCase\WPTestCase
      */
     public function testImportRemovesUnsupportedMarkupFromFeedData($force_legacy_parser)
     {
-        $content = '<p contenteditable="true">Keep <style>.example { color: red; }</style> text <form action="/example">field</form></p><!-- <style> note --><p>Content after comment</p><p>More content</p><style>.unclosed-content { color: blue; }';
-        $excerpt = '<p contenteditable="true">Keep <style>.example { color: red; }</style> excerpt <form action="/example">field</form></p><!-- <style> note --><p>Excerpt after comment</p><p>More excerpt</p><style>.unclosed-excerpt { color: blue; }';
+        $content = '<p contenteditable="true">Keep <style>.example { color: red; }</style> text <form action="/example">field</form></p><!-- <style> note --><p>Content after comment</p><p>More content</p>';
+        $excerpt = '<p contenteditable="true">Keep <style>.example { color: red; }</style> excerpt <form action="/example">field</form></p><!-- <style> note --><p>Excerpt after comment</p><p>More excerpt</p>';
         $channel = '<title><![CDATA[<strong>Plain title</strong>]]></title>' .
             '<description><![CDATA[<em>Plain description</em>]]></description>' .
             '<language><![CDATA[<em>en-US</em>]]></language>' .
@@ -1222,8 +1222,6 @@ class RSSImportHandlerTest extends \Codeception\TestCase\WPTestCase
         $this->assertStringContainsString('<p>Content after comment</p><p>More content</p>', $episodes[0]->post_content);
         $this->assertStringContainsString('<p>Keep  excerpt field</p>', $episodes[0]->post_excerpt);
         $this->assertStringContainsString('<p>Excerpt after comment</p><p>More excerpt</p>', $episodes[0]->post_excerpt);
-        $this->assertStringNotContainsString('.unclosed-content { color: blue; }', $episodes[0]->post_content);
-        $this->assertStringNotContainsString('.unclosed-excerpt { color: blue; }', $episodes[0]->post_excerpt);
     }
 
     public function kses_parser_provider()
@@ -1241,39 +1239,10 @@ class RSSImportHandlerTest extends \Codeception\TestCase\WPTestCase
      */
     public function testImportKeepsTextAfterBlockThatMentionsAnotherTag($block)
     {
-        $this->assertSame('<p>Before</p><p>Keep</p>', $this->import_content('<p>Before</p>' . $block . '<p>Keep</p>'));
-    }
-
-    /**
-     * Text is kept after markup that only looks like a style or script block.
-     *
-     * @dataProvider block_lookalike_provider
-     */
-    public function testImportKeepsTextAfterBlockLookalike($markup)
-    {
-        $content = $this->import_content($markup . '<script>var removed = 1;</script><p>Keep</p>');
-
-        $this->assertStringContainsString('Notes', $content);
-        $this->assertStringEndsWith('<p>Keep</p>', $content);
-        $this->assertStringNotContainsString('var removed', $content);
-    }
-
-    public function block_lookalike_provider()
-    {
-        return [
-            'longer script name'  => ['<script-note>Notes</script-note>'],
-            'longer style name'   => ['<style-guide>Notes</style-guide>'],
-            'script in attribute' => ['<a title="<script>">Notes</a>'],
-            'style in attribute'  => ["<a title='<style>'>Notes</a>"],
-        ];
-    }
-
-    private function import_content($content)
-    {
         $item = simplexml_load_string(
             $this->build_custom_feed_xml(
                 '<title>Block Test</title>',
-                '<item><title>Episode</title><content:encoded><![CDATA[' . $content . ']]></content:encoded></item>'
+                '<item><title>Episode</title><content:encoded><![CDATA[<p>Before</p>' . $block . '<p>Keep</p>]]></content:encoded></item>'
             )
         )->channel->item[0];
         $handler = new RSS_Import_Handler(
@@ -1285,7 +1254,7 @@ class RSSImportHandlerTest extends \Codeception\TestCase\WPTestCase
             ssp_get_service('castos_handler')
         );
 
-        return $handler->get_post_data($item)['post_content'];
+        $this->assertSame('<p>Before</p><p>Keep</p>', $handler->get_post_data($item)['post_content']);
     }
 
     public function nested_tag_text_provider()

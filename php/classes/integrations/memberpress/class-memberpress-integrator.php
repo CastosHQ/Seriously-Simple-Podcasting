@@ -32,6 +32,13 @@ class Memberpress_Integrator extends Abstract_Integrator {
 	use Singleton;
 
 	/**
+	 * Option with the required levels of a series.
+	 *
+	 * @var string
+	 */
+	const SERIES_LEVELS_OPTION = 'series_%s_memberpress_levels';
+
+	/**
 	 * Add list option constant.
 	 *
 	 * @var string
@@ -102,8 +109,10 @@ class Memberpress_Integrator extends Abstract_Integrator {
 
 		if ( is_admin() && ! ssp_is_ajax() ) {
 			$this->init_integration_settings();
-		} elseif ( self::integration_enabled() ) {
-				$this->protect_private_series();
+		}
+
+		if ( self::integration_enabled() ) {
+			$this->protect_private_series();
 		}
 
 		if ( ssp_is_connected_to_castos() ) {
@@ -279,7 +288,7 @@ class Memberpress_Integrator extends Abstract_Integrator {
 				$old_members_data = $mepr_db->get_one_record( $mepr_db->members, array( 'user_id' => $user_id ) );
 
 				$old_memberships = $this->get_memberships( $old_members_data );
-				$new_memberships = $this->get_user_memberships( $user_id );
+				$new_memberships = $this->get_user_level_ids( $user_id );
 
 				if ( $old_memberships === $new_memberships ) {
 					return $query;
@@ -458,39 +467,80 @@ class Memberpress_Integrator extends Abstract_Integrator {
 
 
 	/**
-	 * Protects private series.
-	 * */
-	protected function protect_private_series() {
-		// Protect feed.
-		add_action( 'ssp_before_feed', array( $this, 'protect_feed_access' ) );
-
-		// Protect content.
+	 * Registers the page protection.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @return void
+	 */
+	protected function register_frontend_hooks() {
 		add_filter( 'mepr-last-chance-to-block-content', array( $this, 'protect_content' ), 10, 2 );
 	}
 
 	/**
-	 * Protects access to private feeds.
-	 * */
-	public function protect_feed_access() {
-		$series_slug = $this->feed_handler->get_series_slug();
-		if ( empty( $series_slug ) ) {
-			return;
+	 * Checks whether MemberPress rules apply to the episode itself.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param \WP_Post $episode Episode post.
+	 * @return bool
+	 */
+	protected function is_episode_restricted( $episode ) {
+		return (bool) $this->get_episode_rules( $episode );
+	}
+
+	/**
+	 * Gets the MemberPress rules of an episode, without site-wide rules.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param \WP_Post $episode Episode post.
+	 * @return \MeprRule[]
+	 */
+	protected function get_episode_rules( $episode ) {
+		if ( ! is_callable( array( 'MeprRule', 'get_rules' ) ) ) {
+			return array();
 		}
 
-		$series = get_term_by( 'slug', $this->feed_handler->get_series_slug(), ssp_series_taxonomy() );
+		$rules = array();
+		foreach ( \MeprRule::get_rules( $episode ) as $rule ) {
+			if ( 'all' !== $rule->mepr_type ) {
+				$rules[] = $rule;
+			}
+		}
+		return $rules;
+	}
 
-		$has_access         = true;
-		$required_level_ids = $this->get_series_level_ids( $series->term_id );
-
-		if ( $required_level_ids ) {
-			$has_access = $this->has_access( wp_get_current_user(), $required_level_ids );
+	/**
+	 * Checks the series requirements and the episode's own MemberPress rules.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param \WP_Post $episode Episode post.
+	 * @return bool
+	 */
+	protected function can_access_episode( $episode ) {
+		if ( ! parent::can_access_episode( $episode ) ) {
+			return false;
 		}
 
-		if ( ! $has_access ) {
-			$description = __( 'This content is Private. To access this podcast, contact the site owner.', 'seriously-simple-podcasting' );
-			$this->feed_handler->render_feed_no_access( $series->term_id, $description );
-			exit();
+		$rules = $this->get_episode_rules( $episode );
+		if ( ! $rules ) {
+			return true;
 		}
+
+		$user_id = get_current_user_id();
+		if ( ! $user_id ) {
+			return false;
+		}
+
+		$member = new \MeprUser( $user_id );
+		foreach ( $rules as $rule ) {
+			if ( $member->has_access_from_rule( $rule->ID ) && $rule->has_dripped( $user_id ) && ! $rule->has_expired( $user_id ) ) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/**
@@ -537,55 +587,17 @@ class Memberpress_Integrator extends Abstract_Integrator {
 
 
 	/**
-	 * Check if user has access to the episode.
+	 * Gets the IDs of the user's active memberships.
 	 *
-	 * @param \WP_User $user
-	 * @param int[]    $required_level_ids
+	 * @since 3.18.2
 	 *
-	 * @return bool
+	 * @param int $user_id User ID.
+	 * @return int[]
 	 */
-	protected function has_access( $user, $required_level_ids ) {
-		if ( empty( $required_level_ids ) ) {
-			return true;
-		}
-
-		if ( ! $user->exists() ) {
-			return false;
-		}
-
-		$user_level_ids = $this->get_user_memberships( $user->ID );
-
-		return count( $user_level_ids ) && count( array_intersect( $user_level_ids, $required_level_ids ) );
-	}
-
-
-	/**
-	 * @param int $user_id
-	 *
-	 * @return array
-	 */
-	protected function get_user_memberships( $user_id ) {
+	protected function get_user_level_ids( $user_id ) {
 		$member_data = \MeprUser::member_data( $user_id, array( 'memberships' ) );
 
 		return $this->get_memberships( $member_data );
-	}
-
-
-	/**
-	 * Gets series level ids.
-	 *
-	 * @param int $term_id
-	 *
-	 * @return int[]
-	 */
-	protected function get_series_level_ids( $term_id ) {
-		$levels    = (array) ssp_get_option( sprintf( 'series_%s_memberpress_levels', $term_id ), null );
-		$level_ids = array();
-		foreach ( $levels as $level ) {
-			$level_ids[] = (int) str_replace( 'lvl_', '', $level );
-		}
-
-		return array_filter( $level_ids );
 	}
 
 
@@ -675,32 +687,18 @@ class Memberpress_Integrator extends Abstract_Integrator {
 				),
 				$levels_url
 			);
-
-			return $settings;
 		}
 
 		$checkbox_options = array();
 
-		foreach ( $levels as $level ) {
+		foreach ( (array) $levels as $level ) {
 			$checkbox_options[ 'lvl_' . $level->ID ] = sprintf( 'Require %s to access', $level->post_title );
 		}
 
-		foreach ( $series as $series_item ) {
-			$series_item_settings = array(
-				'id'          => sprintf( 'series_%s_memberpress_levels', $series_item->term_id ),
-				'label'       => $series_item->name,
-				'type'        => 'select2_multi',
-				'options'     => $checkbox_options,
-				'description' => 'Require enrollment to membership',
-			);
-
-			if ( ! $this->is_series_protected_in_castos( $series_item->term_id ) ) {
-				$series_item_settings['type']        = 'info';
-				$series_item_settings['description'] = 'Please first make this podcast private in your Castos dashboard';
-			}
-
-			$settings['fields'][] = $series_item_settings;
-		}
+		$settings['fields'] = array_merge(
+			$settings['fields'],
+			$this->membership_settings_fields( $series, $checkbox_options, 'Require enrollment to membership' )
+		);
 
 		return $settings;
 	}
@@ -721,28 +719,6 @@ class Memberpress_Integrator extends Abstract_Integrator {
 		}
 
 		return true;
-	}
-
-
-	/**
-	 * Check if the series is protected on Castos side.
-	 *
-	 * @param int  $series_id
-	 * @param bool $default
-	 *
-	 * @return bool|mixed
-	 */
-	protected function is_series_protected_in_castos( $series_id, $default = false ) {
-		$podcasts = $this->get_castos_podcasts();
-
-		foreach ( $podcasts as $podcast ) {
-			if ( isset( $podcast['series_id'] ) && $series_id === $podcast['series_id'] ) {
-				return $podcast['is_feed_protected'];
-			}
-		}
-
-		// Return true
-		return $default;
 	}
 
 

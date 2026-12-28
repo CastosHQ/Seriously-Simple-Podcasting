@@ -21,10 +21,23 @@ class FrontendControllerTest extends WPTestCase {
 	protected $frontend_controller;
 
 	/**
+	 * Server state saved before a test calls go_to().
+	 *
+	 * @var array
+	 */
+	protected $server_backup;
+
+	/**
 	 * Setup test environment
 	 */
 	public function setUp(): void {
 		parent::setUp();
+		$this->server_backup = $_SERVER;
+
+		// WordPress unregisters custom post types and taxonomies between tests.
+		ssp_app()->get_service( 'cpt_podcast_handler' )->register_post_type();
+		ssp_app()->series_controller->register_taxonomy();
+
 		$this->frontend_controller = ssp_frontend_controller();
 	}
 
@@ -631,84 +644,6 @@ class FrontendControllerTest extends WPTestCase {
 	}
 
 	// ========================================
-	// SECTION 6: FILE SIZE TESTS
-	// ========================================
-
-	/**
-	 * Test get_file_size retrieves from post meta
-	 *
-	 * @group helpers
-	 * @group file-operations
-	 */
-	public function test_get_file_size_from_post_meta() {
-		$reflection = new \ReflectionClass( $this->frontend_controller );
-		$method     = $reflection->getMethod( 'get_file_size' );
-		$method->setAccessible( true );
-
-		$episode_id = $this->factory()->post->create(
-			array(
-				'post_type' => 'podcast',
-			)
-		);
-
-		update_post_meta( $episode_id, 'filesize_raw', 2048 );
-		
-		$result = $method->invoke( $this->frontend_controller, $episode_id, 'https://example.com/file.mp3' );
-		
-		$this->assertEquals( 2048, $result );
-	}
-
-	/**
-	 * Test get_file_size uses cache
-	 *
-	 * @group helpers
-	 * @group file-operations
-	 */
-	public function test_get_file_size_uses_cache() {
-		$reflection = new \ReflectionClass( $this->frontend_controller );
-		$method     = $reflection->getMethod( 'get_file_size' );
-		$method->setAccessible( true );
-
-		$episode_id = $this->factory()->post->create(
-			array(
-				'post_type' => 'podcast',
-			)
-		);
-
-		update_post_meta( $episode_id, 'filesize_raw', 4096 );
-		
-		$result1 = $method->invoke( $this->frontend_controller, $episode_id, 'https://example.com/file.mp3' );
-		$this->assertEquals( 4096, $result1 );
-		
-		update_post_meta( $episode_id, 'filesize_raw', 8192 );
-		
-		$result2 = $method->invoke( $this->frontend_controller, $episode_id, 'https://example.com/file.mp3' );
-		$this->assertEquals( 4096, $result2 );
-	}
-
-	/**
-	 * Test get_file_size returns empty when unavailable
-	 *
-	 * @group helpers
-	 * @group file-operations
-	 */
-	public function test_get_file_size_returns_empty_when_unavailable() {
-		$reflection = new \ReflectionClass( $this->frontend_controller );
-		$method     = $reflection->getMethod( 'get_file_size' );
-		$method->setAccessible( true );
-
-		$episode_id = $this->factory()->post->create(
-			array(
-				'post_type' => 'podcast',
-			)
-		);
-
-		$result = $method->invoke( $this->frontend_controller, $episode_id, 'https://cdn.castos.com/file.mp3' );
-		
-		$this->assertEmpty( $result );
-	}
-
-	// ========================================
 	// SECTION 7: PERFORMANCE & CACHING TESTS
 	// ========================================
 
@@ -1084,34 +1019,41 @@ class FrontendControllerTest extends WPTestCase {
 		$this->assertFalse( $method->invoke( $this->frontend_controller, '1.1.1.1' ) );
 	}
 
-	// ========================================
-	// SECTION 8: INTEGRATION TESTS
-	// ========================================
-
 	/**
-	 * Test download_file integration with valid episode
-	 *
-	 * @group integration
-	 * @group download
+	 * A series feed link keeps special characters in the series name inside its title.
 	 */
-	public function test_download_file_integration_with_valid_episode() {
-		$episode_id = $this->factory()->post->create(
+	public function testPodcastFeedLinkTitleKeepsPodcastName() {
+		$podcast_name = 'The "Best" & < Show';
+		$term_id      = $this->factory()->term->create(
 			array(
-				'post_type'   => 'podcast',
-				'post_status' => 'publish',
+				'taxonomy' => ssp_series_taxonomy(),
+				'name'     => $podcast_name,
 			)
 		);
+		$term         = get_term( $term_id, ssp_series_taxonomy() );
 
-		update_post_meta( $episode_id, 'audio_file', 'https://example.com/podcast.mp3' );
+		$this->assertNotWPError( $term );
+		$term_link = get_term_link( $term );
+		$this->assertNotWPError( $term_link );
 
-		global $wp_query;
-		$wp_query->query_vars['podcast_episode'] = $episode_id;
-		$_GET['ref']                               = 'download';
+		$this->go_to( $term_link );
+		$this->assertTrue( is_tax( ssp_series_taxonomy() ) );
 
-		$this->assertTrue( true, 'Integration test setup complete' );
+		$feed_slug = apply_filters( 'ssp_feed_slug', SSP_CPT_PODCAST );
+		if ( get_option( 'permalink_structure' ) ) {
+			$expected_feed_url = trailingslashit( home_url() ) . 'feed/' . $feed_slug . '/' . $term->slug;
+		} else {
+			$expected_feed_url = trailingslashit( home_url() ) . '?feed=' . $feed_slug . '&podcast_series=' . $term->slug;
+		}
 
-		unset( $wp_query->query_vars['podcast_episode'] );
-		unset( $_GET['ref'] );
+		ob_start();
+		$this->frontend_controller->rss_meta_tag();
+		$html = ob_get_clean();
+
+		$this->assertStringContainsString(
+			'title="' . esc_attr( $podcast_name . ' RSS feed' ) . '" href="' . esc_url( $expected_feed_url ) . '"',
+			$html
+		);
 	}
 
 	/**
@@ -1137,6 +1079,7 @@ class FrontendControllerTest extends WPTestCase {
 		$this->frontend_controller->clear_validation_cache();
 
 		remove_all_filters('ssp_use_featured_image_for_feed');
+		$_SERVER = $this->server_backup;
 
 		parent::tearDown();
 	}

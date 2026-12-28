@@ -27,6 +27,10 @@ class OnboardingImportTest extends \Codeception\TestCase\WPTestCase
         $this->feed_status = 200;
         $this->handler     = new Onboarding_Import_Handler();
 
+        // WordPress unregisters custom post types and taxonomies between tests.
+        ssp_app()->get_service('cpt_podcast_handler')->register_post_type();
+        ssp_app()->series_controller->register_taxonomy();
+
         add_filter('pre_http_request', [$this, 'intercept_http'], 10, 3);
     }
 
@@ -81,6 +85,29 @@ class OnboardingImportTest extends \Codeception\TestCase\WPTestCase
         return $xml . '</channel></rss>';
     }
 
+    private function build_data_handling_feed()
+    {
+        $title = 'Wizard Show & 20%CBD \\path';
+
+        return '<?xml version="1.0" encoding="UTF-8"?>' .
+            '<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" xmlns:podcast="https://podcastindex.org/namespace/1.0">' .
+            '<channel>' .
+            '<title><![CDATA[<em>' . $title . '</em>]]></title>' .
+            '<description><![CDATA[<p>Wizard description</p>]]></description>' .
+            '<podcast:guid>wizard%20guid</podcast:guid>' .
+            '<itunes:subtitle><![CDATA[<strong>Wizard subtitle</strong>]]></itunes:subtitle>' .
+            '<itunes:author><![CDATA[<em>Wizard author</em>]]></itunes:author>' .
+            '<item>' .
+            '<title><![CDATA[<strong>Wizard episode</strong>]]></title>' .
+            '<content:encoded><![CDATA[<p>Wizard content</p>]]></content:encoded>' .
+            '<itunes:subtitle><![CDATA[<p>Wizard excerpt</p>]]></itunes:subtitle>' .
+            '<pubDate>Wed, 18 Sep 2024 12:00:00 GMT</pubDate>' .
+            '<guid isPermaLink="false">wizard%20episode</guid>' .
+            '<enclosure url="https://example.com/wizard.mp3" length="1000" type="audio/mpeg"/>' .
+            '</item>' .
+            '</channel></rss>';
+    }
+
     private function create_default_series($name = 'My Site')
     {
         $series_id = $this->factory()->term->create(['taxonomy' => ssp_series_taxonomy(), 'name' => $name]);
@@ -107,13 +134,18 @@ class OnboardingImportTest extends \Codeception\TestCase\WPTestCase
      */
     public function testPreviewDescribesTheFeed()
     {
+        $this->feed_body = str_replace(
+            'https://example.com/cover.jpg',
+            'https://example.com/cover-{cover}.jpg',
+            $this->feed_body
+        );
         $summary = $this->handler->preview(self::FEED_URL);
 
         $this->assertNotWPError($summary);
         $this->assertSame('The Audience Show', $summary['title']);
         $this->assertSame('Craig Hewitt', $summary['author']);
         $this->assertSame('Castos', $summary['host']);
-        $this->assertSame('https://example.com/cover.jpg', $summary['image']);
+        $this->assertSame('https://example.com/cover-%7Bcover%7D.jpg', $summary['image']);
         $this->assertSame(3, $summary['episodes']);
     }
 
@@ -129,6 +161,23 @@ class OnboardingImportTest extends \Codeception\TestCase\WPTestCase
 
         $this->assertNotWPError($summary);
         $this->assertSame('example.com', $summary['title']);
+    }
+
+    /**
+     * A channel image URL is cleaned when no iTunes image is present.
+     */
+    public function testPreviewSanitizesChannelImageUrl()
+    {
+        $this->feed_body = str_replace(
+            '<itunes:image href="https://example.com/cover.jpg"/>',
+            '<image><url>https://example.com/channel-{cover}.jpg</url></image>',
+            $this->feed_body
+        );
+
+        $summary = $this->handler->preview(self::FEED_URL);
+
+        $this->assertNotWPError($summary);
+        $this->assertSame('https://example.com/channel-%7Bcover%7D.jpg', $summary['image']);
     }
 
     /**
@@ -354,5 +403,47 @@ class OnboardingImportTest extends \Codeception\TestCase\WPTestCase
         $this->handler->start(self::FEED_URL);
 
         $this->assertSame(0, RSS_Import_Handler::get_import_data('import_progress', 0));
+    }
+
+    /**
+     * The feed name preserves plain text while removing markup.
+     */
+    public function testPodcastNameFromFeedPreservesPlainText()
+    {
+        $feed = simplexml_load_string('<rss><channel><title><![CDATA[<em>Show & 20%CBD \\path</em>]]></title></channel></rss>');
+
+        $this->assertSame('Show & 20%CBD \\path', RSS_Import_Handler::podcast_name_from_feed($feed, self::FEED_URL));
+    }
+
+    /**
+     * The wizard and the ordinary importer use the same cleaned feed values.
+     */
+    public function testWizardStartThenImportUsesCleanedFeedData()
+    {
+        $this->feed_body = $this->build_data_handling_feed();
+        $default_id      = $this->create_default_series('Site Show');
+
+        $start = $this->handler->start(self::FEED_URL);
+
+        $this->assertNotWPError($start);
+        $this->assertSame($default_id, $start['series_id']);
+
+        $config  = get_option('ssp_external_rss');
+        $importer = new RSS_Import_Handler($config, ssp_get_service('castos_handler'));
+        $response = $importer->import_rss_feed();
+
+        $this->assertSame('success', $response['status']);
+        $this->assertTrue($response['is_finished']);
+        $this->assertSame('Wizard Show & 20%CBD \\path', ssp_get_option('data_title', '', $default_id));
+        $this->assertSame('Wizard subtitle', ssp_get_option('data_subtitle', '', $default_id));
+        $this->assertSame('Wizard author', ssp_get_option('data_author', '', $default_id));
+        $this->assertSame('Wizard description', ssp_get_option('data_description', '', $default_id));
+        $this->assertSame('wizard%20guid', ssp_get_option('data_guid', '', $default_id));
+
+        $episodes = get_posts(['post_type' => SSP_CPT_PODCAST, 'numberposts' => -1]);
+        $this->assertCount(1, $episodes);
+        $this->assertSame('Wizard episode', $episodes[0]->post_title);
+        $this->assertSame('<p>Wizard content</p>', $episodes[0]->post_content);
+        $this->assertSame('<p>Wizard excerpt</p>', $episodes[0]->post_excerpt);
     }
 }

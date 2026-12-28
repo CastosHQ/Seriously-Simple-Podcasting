@@ -55,6 +55,30 @@ class Episode_Repository implements Service {
 	const MAX_PLAYLIST_LIMIT = 100;
 
 	/**
+	 * IPv4 ranges the server must not contact when it checks a remote file.
+	 *
+	 * Listed here because older supported WordPress versions block only some of them.
+	 *
+	 * @since 3.18.2
+	 */
+	const INTERNAL_IP_RANGES = array(
+		'0.0.0.0/8',
+		'10.0.0.0/8',
+		'100.64.0.0/10',
+		'127.0.0.0/8',
+		'169.254.0.0/16',
+		'172.16.0.0/12',
+		'192.0.0.0/24',
+		'192.0.2.0/24',
+		'192.88.99.0/24',
+		'192.168.0.0/16',
+		'198.18.0.0/15',
+		'198.51.100.0/24',
+		'203.0.113.0/24',
+		'224.0.0.0/3',
+	);
+
+	/**
 	 * Feed handler instance.
 	 *
 	 * @var Feed_Handler
@@ -1231,11 +1255,8 @@ class Episode_Repository implements Service {
 				require_once ABSPATH . 'wp-admin/includes/media.php';
 			}
 
-			// translate file URL to local file path if possible
-			$file = $this->get_local_file_path( $file );
-
-			// Get file data (for local file)
-			$data = wp_read_audio_metadata( $file );
+			$local_file = $this->get_local_file_path( $file );
+			$data       = $local_file ? wp_read_audio_metadata( $local_file ) : false;
 
 			$raw = $formatted = '';
 
@@ -1243,17 +1264,9 @@ class Episode_Repository implements Service {
 				$raw       = $data['filesize'];
 				$formatted = $this->format_bytes( $raw );
 			} else {
+				$data = $this->get_safe_remote_file_headers( $file );
 
-				// get file data (for remote file)
-				$data = wp_remote_head(
-					$file,
-					array(
-						'timeout'     => 10,
-						'redirection' => 5,
-					)
-				);
-
-				if ( ! is_wp_error( $data ) && is_array( $data ) && isset( $data['headers']['content-length'] ) ) {
+				if ( 200 === wp_remote_retrieve_response_code( $data ) && isset( $data['headers']['content-length'] ) ) {
 					$raw       = $data['headers']['content-length'];
 					$formatted = $this->format_bytes( $raw );
 				}
@@ -1265,7 +1278,171 @@ class Episode_Repository implements Service {
 					'formatted' => $formatted,
 				);
 
-				return apply_filters( 'ssp_file_size', $size, $file );
+				return apply_filters( 'ssp_file_size', $size, $local_file ? $local_file : $file );
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Fetches remote headers after checking each redirect destination.
+	 *
+	 * @since 3.18.2
+	 * @param string $url Media URL.
+	 * @return array|false HTTP response, or false if the request cannot be made safely.
+	 */
+	protected function get_safe_remote_file_headers( $url ) {
+		$max_requests = 6; // The first request and up to five redirects.
+		$cookies      = array();
+
+		for ( $request = 1; $request <= $max_requests; $request++ ) {
+			if ( ! $url || ! $this->is_safe_file_size_host( $url ) ) {
+				return false;
+			}
+
+			$response = wp_safe_remote_head(
+				$url,
+				array(
+					'timeout'     => 10,
+					'redirection' => 0,
+					'cookies'     => $cookies,
+				)
+			);
+			if ( is_wp_error( $response ) ) {
+				return false;
+			}
+
+			$status = wp_remote_retrieve_response_code( $response );
+			if ( $status < 300 || $status > 399 ) {
+				return $response;
+			}
+
+			$cookies = $this->get_redirect_cookies( $response );
+			$url     = $this->resolve_redirect_url( $url, wp_remote_retrieve_header( $response, 'location' ) );
+		}
+
+		return false;
+	}
+
+	/**
+	 * Gets the cookies to send with the next redirect request, including those already sent.
+	 *
+	 * Reads the raw values, because wp_remote_retrieve_cookies() decodes them and they are not encoded again.
+	 *
+	 * @since 3.18.2
+	 * @param array $response HTTP response.
+	 * @return \WP_Http_Cookie[]
+	 */
+	protected function get_redirect_cookies( $response ) {
+		$http_response = $response['http_response'] ?? null;
+		if ( ! $http_response instanceof \WP_HTTP_Requests_Response ) {
+			return array();
+		}
+
+		$cookies = array();
+		foreach ( $http_response->get_response_object()->cookies as $cookie ) {
+			if ( $cookie->is_expired() ) {
+				continue;
+			}
+
+			$cookies[] = new \WP_Http_Cookie(
+				array(
+					'name'      => $cookie->name,
+					'value'     => $cookie->value,
+					'expires'   => $cookie->attributes['max-age'] ?? $cookie->attributes['expires'] ?? null, // Max-Age wins; Requests stores it as a timestamp.
+					'path'      => $cookie->attributes['path'] ?? null,
+					'domain'    => $cookie->attributes['domain'] ?? null,
+					'host_only' => $cookie->flags['host-only'] ?? null,
+				)
+			);
+		}
+
+		return $cookies;
+	}
+
+	/**
+	 * Resolves a redirect's Location header against the URL that sent it.
+	 *
+	 * Uses the Requests library because WP_Http::make_absolute_url() can loop forever
+	 * on crafted paths in older supported WordPress versions.
+	 *
+	 * @since 3.18.2
+	 * @param string       $url      URL that answered with the redirect.
+	 * @param string|array $location Location header; the last one counts if there are several.
+	 * @return string|false Absolute URL, or false if it cannot be resolved.
+	 */
+	protected function resolve_redirect_url( $url, $location ) {
+		if ( is_array( $location ) ) {
+			$location = end( $location );
+		}
+
+		// Resolving gets slow for very long values.
+		if ( ! is_string( $location ) || '' === $location || strlen( $location ) > 8192 ) {
+			return false;
+		}
+
+		$iri_class = class_exists( '\\WpOrg\\Requests\\Iri' ) ? '\\WpOrg\\Requests\\Iri' : '\\Requests_IRI';
+
+		try {
+			$resolved = $iri_class::absolutize( $url, $location );
+
+			return $resolved ? $resolved->uri : false;
+		} catch ( \Throwable $error ) {
+			return false;
+		}
+	}
+
+	/**
+	 * Checks that a URL's host does not point to an internal IPv4 address.
+	 *
+	 * Makes the same exceptions as WordPress: the site's own host, and hosts allowed
+	 * through the http_request_host_is_external filter.
+	 *
+	 * @since 3.18.2
+	 * @param string $url Media URL.
+	 * @return bool Whether the host is eligible for a safe HTTP request.
+	 */
+	protected function is_safe_file_size_host( $url ) {
+		$host = wp_parse_url( $url, PHP_URL_HOST );
+		if ( ! is_string( $host ) || '' === $host ) {
+			return false;
+		}
+
+		$site_host = wp_parse_url( get_option( 'home' ), PHP_URL_HOST );
+		if ( is_string( $site_host ) && 0 === strcasecmp( $host, $site_host ) ) {
+			return true;
+		}
+
+		$host      = trim( $host, '.' );
+		$addresses = filter_var( $host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4 ) ? array( $host ) : gethostbynamel( $host );
+		if ( ! $addresses ) {
+			return false;
+		}
+
+		foreach ( $addresses as $address ) {
+			if ( $this->is_internal_ip( $address ) ) {
+				return (bool) apply_filters( 'http_request_host_is_external', false, $host, $url ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Use the core HTTP host filter.
+			}
+		}
+
+		return true;
+	}
+
+	/**
+	 * Checks whether an IPv4 address belongs to an internal range.
+	 *
+	 * @since 3.18.2
+	 * @param string $address IPv4 address.
+	 * @return bool
+	 */
+	protected function is_internal_ip( $address ) {
+		foreach ( self::INTERNAL_IP_RANGES as $range ) {
+			list( $network, $prefix_length ) = explode( '/', $range );
+
+			$host_bits = 32 - (int) $prefix_length;
+			if ( 0 === ( ip2long( $address ) ^ ip2long( $network ) ) >> $host_bits ) {
+				return true;
 			}
 		}
 
@@ -1295,11 +1472,8 @@ class Episode_Repository implements Service {
 				require_once ABSPATH . 'wp-admin/includes/media.php';
 			}
 
-			// translate file URL to local file path if possible
-			$file = $this->get_local_file_path( $file );
-
-			// Get file data (will only work for local files)
-			$data = wp_read_audio_metadata( $file );
+			$local_file = $this->get_local_file_path( $file );
+			$data       = $local_file ? wp_read_audio_metadata( $local_file ) : false;
 
 			$duration = false;
 
@@ -1313,14 +1487,14 @@ class Episode_Repository implements Service {
 			// the frame count is a no-op for the rest, so every mono file takes this path
 			// rather than us second-guessing which ones getID3 got wrong.
 			if ( $this->is_mono_mp3( $data ) ) {
-				$frame_duration = $this->get_mp3_frame_based_duration( $file );
+				$frame_duration = $this->get_mp3_frame_based_duration( $local_file );
 
 				if ( false !== $frame_duration ) {
 					$duration = $frame_duration;
 				}
 			}
 
-			return apply_filters( 'ssp_file_duration', $duration, $file );
+			return apply_filters( 'ssp_file_duration', $duration, $local_file ? $local_file : $file );
 		}
 
 		return false;
@@ -1516,43 +1690,70 @@ class Episode_Repository implements Service {
 	}
 
 	/**
-	 * Returns a local file path for the given file URL if it's local. Otherwise
-	 * returns the original URL
+	 * Resolves an uploads URL to a local audio or video file.
 	 *
-	 * @param string    file
+	 * @since 3.18.2 Returns false for URLs that cannot be mapped to an uploads media file.
 	 *
-	 * @return   string    file or local file path
+	 * @param string $url File URL.
+	 * @return string|false Resolved file path, or false if the URL cannot be mapped.
 	 */
 	public function get_local_file_path( $url ) {
-
-		// Identify file by root path and not URL (required for getID3 class)
-		$site_root = trailingslashit( ABSPATH );
-
-		// Remove common dirs from the ends of site_url and site_root, so that file can be outside of the WordPress installation
-		$root_chunks = explode( '/', $site_root );
-		$url_chunks  = explode( '/', $this->site_url );
-
-		end( $root_chunks );
-		end( $url_chunks );
-
-		while ( ! is_null( key( $root_chunks ) ) && ! is_null( key( $url_chunks ) ) && ( current( $root_chunks ) == current( $url_chunks ) ) ) {
-			array_pop( $root_chunks );
-			array_pop( $url_chunks );
-			end( $root_chunks );
-			end( $url_chunks );
+		$uploads = wp_upload_dir();
+		if ( ! is_string( $url ) || empty( $uploads['baseurl'] ) || empty( $uploads['basedir'] ) ) {
+			return false;
 		}
 
-		$site_root = implode( '/', $root_chunks );
-		$site_url  = implode( '/', $url_chunks );
-
-		// Make sure that $site_url and $url both use https
-		if ( 'https:' === $url_chunks[0] ) {
-			$url = str_replace( 'http:', 'https:', $url );
+		$base_url = trailingslashit( $uploads['baseurl'] );
+		$origin   = $this->get_url_origin( $url );
+		if ( ! $origin || $origin !== $this->get_url_origin( $base_url ) ) {
+			return false;
 		}
 
-		$file = str_replace( $site_url, $site_root, $url );
+		$path      = (string) wp_parse_url( $url, PHP_URL_PATH );
+		$base_path = (string) wp_parse_url( $base_url, PHP_URL_PATH );
+		if ( 0 !== strpos( $path, $base_path ) ) {
+			return false;
+		}
 
-		return $file;
+		$relative_path = rawurldecode( substr( $path, strlen( $base_path ) ) );
+		if ( false !== strpos( $relative_path, "\0" ) ) {
+			return false;
+		}
+
+		$base_dir = realpath( $uploads['basedir'] );
+		$file     = realpath( trailingslashit( $uploads['basedir'] ) . $relative_path );
+		if ( ! $base_dir || ! $file || ! is_file( $file ) ) {
+			return false;
+		}
+
+		// realpath() has resolved any "../" and symlinks, so this proves the file is inside uploads.
+		if ( 0 !== strpos( wp_normalize_path( $file ), trailingslashit( wp_normalize_path( $base_dir ) ) ) ) {
+			return false;
+		}
+
+		$filetype = wp_check_filetype( $file );
+
+		return preg_match( '#^(audio|video)/#', (string) $filetype['type'] ) ? $file : false;
+	}
+
+	/**
+	 * Gets the host and port of an HTTP or HTTPS URL, ignoring which of the two it uses.
+	 *
+	 * @since 3.18.2
+	 * @param string $url URL.
+	 * @return string|false Host and port, or false if the URL is not plain HTTP(S).
+	 */
+	protected function get_url_origin( $url ) {
+		$parts = wp_parse_url( $url );
+		if ( empty( $parts['scheme'] ) || empty( $parts['host'] ) || isset( $parts['user'] ) || isset( $parts['pass'] ) ) {
+			return false;
+		}
+
+		if ( ! in_array( strtolower( $parts['scheme'] ), array( 'http', 'https' ), true ) ) {
+			return false;
+		}
+
+		return strtolower( $parts['host'] ) . ':' . ( $parts['port'] ?? '' );
 	}
 
 

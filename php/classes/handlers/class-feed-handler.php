@@ -9,6 +9,7 @@ namespace SeriouslySimplePodcasting\Handlers;
 
 use SeriouslySimplePodcasting\Interfaces\Service;
 use SeriouslySimplePodcasting\Renderers\Renderer;
+use SeriouslySimplePodcasting\Helpers\Episode_Membership_Query;
 use SeriouslySimplePodcasting\Traits\Useful_Variables;
 use WP_Query;
 
@@ -36,6 +37,12 @@ class Feed_Handler implements Service {
 	 * @see https://tools.ietf.org/html/rfc4122#section-4.3
 	 */
 	const EPISODE_NAMESPACE_UUID = '6ba7b810-9dad-11d1-80b4-00c04fd430c8';
+
+	/** Most episodes checked for membership restrictions before the feed query. */
+	const RESTRICTION_CHECK_LIMIT = 500;
+
+	/** Episodes loaded at once for that check. */
+	const RESTRICTION_CHECK_BATCH = 50;
 
 	/**
 	 * Settings handler.
@@ -379,7 +386,7 @@ class Feed_Handler implements Service {
 	 * @return array Query arguments.
 	 */
 	protected function exclude_private_series( $args, $series_id ) {
-		$feed_series_id = $series_id ? (int) $series_id : ssp_get_default_series_id();
+		$feed_series_id = $this->resolve_feed_series_id( $series_id );
 		$clauses        = array();
 
 		$term_ids = get_terms(
@@ -788,6 +795,32 @@ class Feed_Handler implements Service {
 	}
 
 	/**
+	 * Gets the series a feed belongs to.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param int $series_id Feed series ID, or zero for the default feed.
+	 * @return int
+	 */
+	protected function resolve_feed_series_id( $series_id ) {
+		return $series_id ? (int) $series_id : ssp_get_default_series_id();
+	}
+
+	/**
+	 * Checks whether a feed belongs to a series with membership requirements.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param int $series_id Feed series ID, or zero for the default feed.
+	 * @return bool
+	 */
+	public function is_membership_restricted_feed( $series_id ) {
+		$series_id = $this->resolve_feed_series_id( $series_id );
+
+		return $series_id && Episode_Membership_Query::is_series_restricted( $series_id );
+	}
+
+	/**
 	 * Gets the feed query.
 	 *
 	 * @param string $series_slug  Series slug.
@@ -812,9 +845,103 @@ class Feed_Handler implements Service {
 			$args['meta_key'] = 'date_recorded';
 		}
 
-		return new WP_Query( $args );
+		return new WP_Query( $this->apply_membership_rules( $args, $series_id ) );
 	}
 
+	/**
+	 * Leaves out the episodes that membership rules keep from a feed. Needs the final query arguments.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param array $args      Feed query arguments.
+	 * @param int   $series_id Feed series ID, or zero for the default feed.
+	 * @return array
+	 */
+	protected function apply_membership_rules( $args, $series_id ) {
+		$membership_query = Episode_Membership_Query::instance();
+		if ( $this->is_membership_restricted_feed( $series_id ) ) {
+			return $membership_query->prepare_query( $args, Episode_Membership_Query::MODE_VISITOR );
+		}
+
+		$args = $membership_query->prepare_query( $args, Episode_Membership_Query::MODE_PUBLIC );
+		return has_filter( 'ssp_episode_has_membership_restrictions' ) ? $this->exclude_restricted_episodes( $args ) : $args;
+	}
+
+	/**
+	 * Checks whether membership rules let an episode into a feed.
+	 *
+	 * A members-only feed follows the current user's access. Other feeds may be cached, so they leave out
+	 * restricted episodes for everyone.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param int $episode_id Episode ID.
+	 * @param int $series_id  Feed series ID, or zero for the default feed.
+	 * @return bool
+	 */
+	public function is_episode_allowed_in_feed( $episode_id, $series_id ) {
+		return $this->is_membership_restricted_feed( $series_id )
+			? ssp_can_access_episode( $episode_id )
+			: ! $this->is_membership_restricted_episode( get_post( $episode_id ) );
+	}
+
+	/**
+	 * Checks whether the membership plugin itself restricts an episode.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param \WP_Post $episode Episode post.
+	 * @return bool
+	 */
+	protected function is_membership_restricted_episode( $episode ) {
+		// Internal hook, answered by the membership integrations.
+		return (bool) apply_filters( 'ssp_episode_has_membership_restrictions', false, $episode );
+	}
+
+	/**
+	 * Excludes restricted episodes, so that public ones fill the feed up to its limit.
+	 *
+	 * Checks up to RESTRICTION_CHECK_LIMIT episodes. Restricted ones beyond that are skipped when the feed is rendered.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param array $args Feed query arguments.
+	 * @return array
+	 */
+	protected function exclude_restricted_episodes( $args ) {
+		$limit      = (int) $args['posts_per_page'];
+		$first      = (int) ( $args['offset'] ?? 0 );
+		$allowed    = 0;
+		$restricted = array();
+
+		for ( $offset = 0; $offset < self::RESTRICTION_CHECK_LIMIT && $allowed < $limit; $offset += self::RESTRICTION_CHECK_BATCH ) {
+			$batch_args = array(
+				'posts_per_page' => self::RESTRICTION_CHECK_BATCH,
+				'offset'         => $first + $offset,
+				'nopaging'       => false,
+				'no_found_rows'  => true,
+			);
+			$episodes   = ( new WP_Query( array_merge( $args, $batch_args ) ) )->posts;
+
+			foreach ( $episodes as $episode ) {
+				if ( $this->is_membership_restricted_episode( $episode ) ) {
+					$restricted[] = $episode->ID;
+				} elseif ( ++$allowed >= $limit ) {
+					break;
+				}
+			}
+
+			if ( count( $episodes ) < self::RESTRICTION_CHECK_BATCH ) {
+				break;
+			}
+		}
+
+		if ( $restricted ) {
+			$args['post__not_in'] = array_merge( $args['post__not_in'] ?? array(), $restricted );
+		}
+
+		return $args;
+	}
 
 	/**
 	 * Gets the feed link.

@@ -654,19 +654,22 @@ if ( ! function_exists( 'ssp_get_feed_category_output' ) ) {
 }
 
 if ( ! function_exists( 'ssp_readfile_chunked' ) ) {
+	// Tells the download route that this version, not a site's own replacement, is in use.
+	define( 'SSP_READFILE_CHUNKED_SUPPORTS_STREAMS', true );
 
 	/**
 	 * Reads file in chunks so big downloads are possible without changing PHP.INI - http://codeigniter.com/wiki/Download_helper_for_large_files/
 	 *
-	 * @param string    file
-	 * @param boolean   return bytes of file
+	 * @param string|resource $file     Local file path or open stream.
+	 * @param bool            $retbytes Return bytes of file.
 	 *
-	 * @return   mixed
-	 * @since     1.0.0
+	 * @return mixed
+	 * @since 1.0.0
+	 * @since 3.18.2 Accepts an open stream.
 	 */
 	function ssp_readfile_chunked( $file, $retbytes = true ) {
 		try {
-			$handle = fopen( $file, 'rb' );
+			$handle = is_resource( $file ) ? $file : fopen( $file, 'rb' );
 			if ( $handle === false ) {
 				return false;
 			}
@@ -677,13 +680,13 @@ if ( ! function_exists( 'ssp_readfile_chunked' ) ) {
 			ini_set( 'output_buffering', 'off' );
 			ini_set( 'zlib.output_compression', 'off' );
 
-			fpassthru( $handle );
+			$result = fpassthru( $handle );
 			fclose( $handle );
 
-			return true;
+			return false !== $result;
 		} catch ( \Throwable $e ) {
 			$logger = new Log_Helper();
-			$logger->log( 'Error in ' . __FUNCTION__ . ': ' . $e->getMessage(), 'File: ' . $file );
+			$logger->log( 'Error in ' . __FUNCTION__ . ': ' . $e->getMessage(), 'File: ' . ( is_string( $file ) ? $file : '[stream]' ) );
 
 			return false;
 		}

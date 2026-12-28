@@ -32,6 +32,16 @@ class WC_Memberships_Integrator extends Abstract_Integrator {
 	use Singleton;
 
 	/**
+	 * Option with the required levels of a series.
+	 *
+	 * @var string
+	 */
+	const SERIES_LEVELS_OPTION = 'series_%s_wcmps_levels';
+
+	/** Access to one restricted series of an episode is enough. */
+	const ANY_SERIES_GRANTS_ACCESS = true;
+
+	/**
 	 * Add list option constant.
 	 *
 	 * @var string
@@ -143,8 +153,10 @@ class WC_Memberships_Integrator extends Abstract_Integrator {
 
 		if ( is_admin() && ! ssp_is_ajax() ) {
 			$this->init_integration_settings();
-		} elseif ( self::integration_enabled() ) {
-				$this->protect_private_series();
+		}
+
+		if ( self::integration_enabled() ) {
+			$this->protect_private_series();
 		}
 
 		if ( ssp_is_connected_to_castos() ) {
@@ -559,39 +571,48 @@ class WC_Memberships_Integrator extends Abstract_Integrator {
 
 
 	/**
-	 * Protects private series.
-	 * */
-	protected function protect_private_series() {
-		// Protect feed.
-		add_action( 'ssp_before_feed', array( $this, 'protect_feed_access' ) );
-
-		// Protect content.
+	 * Registers the excerpt player check.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @return void
+	 */
+	protected function register_frontend_hooks() {
 		add_filter( 'ssp_show_excerpt_player', array( $this, 'hide_player_from_excerpt' ), 10, 2 );
 	}
 
 	/**
-	 * Protects access to private feeds.
-	 * */
-	public function protect_feed_access() {
-		$series_slug = $this->feed_handler->get_series_slug();
-		if ( empty( $series_slug ) ) {
-			return;
+	 * Checks the episode's WooCommerce Memberships content rules.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param \WP_Post $episode Episode post.
+	 * @return bool
+	 */
+	protected function is_episode_restricted( $episode ) {
+		return function_exists( 'wc_memberships_is_post_content_restricted' ) && wc_memberships_is_post_content_restricted( $episode->ID );
+	}
+
+	/**
+	 * Checks the required membership plans and the episode permissions.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param \WP_Post $episode Episode post.
+	 * @return bool
+	 */
+	protected function can_access_episode( $episode ) {
+		if ( ! parent::can_access_episode( $episode ) ) {
+			return false;
 		}
 
-		$series = get_term_by( 'slug', $this->feed_handler->get_series_slug(), ssp_series_taxonomy() );
-
-		$has_access         = true;
-		$required_level_ids = $this->get_series_level_ids( $series->term_id );
-
-		if ( $required_level_ids ) {
-			$has_access = $this->has_access( wp_get_current_user(), $required_level_ids );
+		// The plugin can be active but not loaded, for example without WooCommerce. Then nobody has its capabilities.
+		if ( ! function_exists( 'wc_memberships_get_user_active_memberships' ) ) {
+			return true;
 		}
 
-		if ( ! $has_access ) {
-			$description = __( 'This content is Private. To access this podcast, contact the site owner.', 'seriously-simple-podcasting' );
-			$this->feed_handler->render_feed_no_access( $series->term_id, $description );
-			exit();
-		}
+		return current_user_can( 'wc_memberships_view_restricted_post_content', $episode->ID )
+			&& current_user_can( 'wc_memberships_view_delayed_post_content', $episode->ID );
 	}
 
 	/**
@@ -609,25 +630,16 @@ class WC_Memberships_Integrator extends Abstract_Integrator {
 
 
 	/**
-	 * Check if user has access to the episode.
+	 * Gets the plan IDs of the user's active memberships.
 	 *
-	 * @param WP_User $user
-	 * @param int[]   $required_level_ids
+	 * @since 3.18.2
 	 *
-	 * @return bool
+	 * @param int $user_id User ID.
+	 * @return int[]
 	 */
-	protected function has_access( $user, $required_level_ids ) {
-		if ( empty( $required_level_ids ) ) {
-			return true;
-		}
-
-		if ( ! $user->exists() ) {
-			return false;
-		}
-
-		$user_membership_ids = $this->get_user_membership_ids( $user->ID );
-
-		return count( $user_membership_ids ) && count( array_intersect( $user_membership_ids, $required_level_ids ) );
+	protected function get_user_level_ids( $user_id ) {
+		// Checked here only: the subscriber sync must not take a missing plugin for a user without memberships.
+		return function_exists( 'wc_memberships_get_user_active_memberships' ) ? $this->get_user_membership_ids( $user_id ) : array();
 	}
 
 	/**
@@ -644,24 +656,6 @@ class WC_Memberships_Integrator extends Abstract_Integrator {
 			},
 			$user_active_memberships
 		);
-	}
-
-
-	/**
-	 * Gets series level ids.
-	 *
-	 * @param int $term_id
-	 *
-	 * @return int[]
-	 */
-	protected function get_series_level_ids( $term_id ) {
-		$levels    = (array) ssp_get_option( sprintf( 'series_%s_wcmps_levels', $term_id ), null );
-		$level_ids = array();
-		foreach ( $levels as $level ) {
-			$level_ids[] = (int) str_replace( 'lvl_', '', $level );
-		}
-
-		return array_filter( $level_ids );
 	}
 
 
@@ -751,32 +745,18 @@ class WC_Memberships_Integrator extends Abstract_Integrator {
 				),
 				$levels_url
 			);
-
-			return $settings;
 		}
 
 		$checkbox_options = array();
 
-		foreach ( $levels as $level ) {
+		foreach ( (array) $levels as $level ) {
 			$checkbox_options[ 'lvl_' . $level->id ] = sprintf( 'Require %s to access', $level->name );
 		}
 
-		foreach ( $series as $series_item ) {
-			$series_item_settings = array(
-				'id'          => sprintf( 'series_%s_wcmps_levels', $series_item->term_id ),
-				'label'       => $series_item->name,
-				'type'        => 'select2_multi',
-				'options'     => $checkbox_options,
-				'description' => 'Require enrollment to membership',
-			);
-
-			if ( ! $this->is_series_protected_in_castos( $series_item->term_id ) ) {
-				$series_item_settings['type']        = 'info';
-				$series_item_settings['description'] = 'Please first make this podcast private in your Castos dashboard';
-			}
-
-			$settings['fields'][] = $series_item_settings;
-		}
+		$settings['fields'] = array_merge(
+			$settings['fields'],
+			$this->membership_settings_fields( $series, $checkbox_options, 'Require enrollment to membership' )
+		);
 
 		return $settings;
 	}
@@ -801,33 +781,11 @@ class WC_Memberships_Integrator extends Abstract_Integrator {
 
 
 	/**
-	 * Check if the series is protected on Castos side.
-	 *
-	 * @param int  $series_id
-	 * @param bool $default
-	 *
-	 * @return bool|mixed
-	 */
-	protected function is_series_protected_in_castos( $series_id, $default = false ) {
-		$podcasts = $this->get_castos_podcasts();
-
-		foreach ( $podcasts as $podcast ) {
-			if ( isset( $podcast['series_id'] ) && $series_id === $podcast['series_id'] ) {
-				return $podcast['is_feed_protected'];
-			}
-		}
-
-		// Return true
-		return $default;
-	}
-
-
-	/**
 	 * Gets all possible membership levels.
 	 *
 	 * @return \WC_Memberships_Membership_Plan[]
 	 */
 	protected function get_membership_levels() {
-		return wc_memberships_get_membership_plans();
+		return function_exists( 'wc_memberships_get_membership_plans' ) ? wc_memberships_get_membership_plans() : array();
 	}
 }

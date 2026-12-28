@@ -8,6 +8,8 @@
 
 namespace SeriouslySimplePodcasting\Rest;
 
+use SeriouslySimplePodcasting\Helpers\Log_Helper;
+
 /**
  * Verifies the action-bound HMAC signature that Castos sends with its REST requests.
  *
@@ -15,6 +17,13 @@ namespace SeriouslySimplePodcasting\Rest;
  * @since 3.18.1
  */
 class Castos_Request_Authenticator {
+
+	/**
+	 * Prefix of the option names that store nonce claims.
+	 *
+	 * @since 3.18.2
+	 */
+	const NONCE_CLAIM_PREFIX = 'ssp_castos_nonce_';
 
 	/**
 	 * The last request that passed Castos authentication.
@@ -82,7 +91,7 @@ class Castos_Request_Authenticator {
 
 		// Reject nonce reuse within the freshness window. Checked after signature verification so
 		// the nonce store can only ever hold values an attacker could not have forged.
-		if ( self::is_nonce_used( $nonce, (int) $timestamp ) ) {
+		if ( ! self::claim_nonce( $nonce, (int) $timestamp ) ) {
 			return new \WP_Error( 'replayed_nonce', 'Request signature invalid.', $status_401 );
 		}
 
@@ -108,44 +117,143 @@ class Castos_Request_Authenticator {
 	}
 
 	/**
-	 * Records a verified nonce and reports whether it was already seen.
+	 * Claims a verified nonce, so that only one request can use it.
 	 *
 	 * Only valid (signature-verified) nonces reach this point, so the store
-	 * cannot be flooded with forged values. The record lasts until the signed timestamp
+	 * cannot be flooded with forged values. The claim lasts until the signed timestamp
 	 * leaves the freshness window, after which the timestamp check rejects the request
 	 * anyway. Counting from the timestamp rather than from now keeps a request signed
-	 * by a clock that runs ahead from being replayed after the record expires.
+	 * by a clock that runs ahead from being replayed after the claim expires.
 	 *
-	 * The first claim is atomic via wp_cache_add(), which fails if the key already
-	 * exists — closing the read-then-write race between concurrent replays on sites
-	 * with a persistent object cache. A transient provides the durable record (and
-	 * the store itself on sites without a persistent object cache, where wp_cache_add
-	 * is per-request only; there the residual replay is of the *same* request, which
-	 * the action binding already renders idempotent).
+	 * A nonce that could not be stored is accepted and logged: a database problem
+	 * must not block valid Castos requests.
 	 *
 	 * @since 3.16.3
 	 * @since 3.18.1 Moved from Episodes_Rest_Controller::is_nonce_used().
+	 * @since 3.18.2 Renamed from is_nonce_used(), returns the opposite value, and stores
+	 *               claims atomically in the options table.
 	 *
 	 * @param string $nonce     Per-request nonce header value.
 	 * @param int    $timestamp Signed request timestamp.
 	 *
-	 * @return bool True if the nonce was already used (replay), false on first use.
+	 * @return bool True if the request may proceed, false if the nonce was already used.
 	 */
-	private static function is_nonce_used( $nonce, $timestamp ) {
-		$key = 'ssp_castos_nonce_' . md5( $nonce );
-		$ttl = max( 1, $timestamp + self::signature_freshness() - time() + 1 );
+	private static function claim_nonce( $nonce, $timestamp ) {
+		$name     = self::NONCE_CLAIM_PREFIX . hash( 'sha256', $nonce );
+		$now      = time();
+		$expires  = max( $now, $timestamp + self::signature_freshness() ) + 1;
+		$inserted = self::insert_nonce_claim( $name, $expires );
+		$stored   = self::count_nonce_claims( $name );
 
-		if ( ! wp_cache_add( $key, 1, 'ssp_castos_nonce', $ttl ) ) {
+		// Without a count, only an ignored insert suggests that the nonce is already stored.
+		if ( null === $stored ) {
+			self::log_nonce_storage_failure();
+			return 0 !== $inserted;
+		}
+
+		// The insert failed, or a damaged table ignored it.
+		if ( 0 === $stored ) {
+			self::log_nonce_storage_failure();
 			return true;
 		}
 
-		if ( false !== get_transient( $key ) ) {
-			return true;
+		// More than one row means the table lost its unique index and accepted a duplicate.
+		if ( 1 !== $inserted || 1 !== $stored ) {
+			return false;
 		}
 
-		set_transient( $key, 1, $ttl );
+		self::cleanup_expired_nonce_claims( $now );
 
-		return false;
+		return true;
+	}
+
+	/**
+	 * Inserts a nonce claim unless one with the same name exists.
+	 *
+	 * The database decides which of several simultaneous requests gets the claim.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param string $name    Option name of the claim.
+	 * @param int    $expires Unix timestamp from which the claim can be deleted.
+	 *
+	 * @return int|false Number of inserted rows, or false on a database error.
+	 */
+	private static function insert_nonce_claim( $name, $expires ) {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- add_option() is not atomic.
+		return $wpdb->query(
+			$wpdb->prepare(
+				"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %d, 'no')",
+				$name,
+				$expires
+			)
+		);
+	}
+
+	/**
+	 * Counts the stored claims with the given name.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param string $name Option name of the claim.
+	 *
+	 * @return int|null Number of claims, or null on a database error.
+	 */
+	private static function count_nonce_claims( $name ) {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- The count must come from the database.
+		$count = $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->options} WHERE option_name = %s", $name ) );
+
+		return null === $count ? null : (int) $count;
+	}
+
+	/**
+	 * Logs a nonce claim storage failure without including request data.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @return void
+	 */
+	private static function log_nonce_storage_failure() {
+		$logger = new Log_Helper();
+		$logger->log( __METHOD__ . ': Could not store or verify a Castos nonce claim.' );
+	}
+
+	/**
+	 * Deletes up to 100 expired nonce claims.
+	 *
+	 * Selects first and deletes by exact name, so the delete does not lock a range
+	 * of rows that other requests are inserting into.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param int $now Current Unix timestamp.
+	 *
+	 * @return void
+	 */
+	private static function cleanup_expired_nonce_claims( $now ) {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Claims are never cached.
+		$names = $wpdb->get_col(
+			$wpdb->prepare(
+				"SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s AND CAST(option_value AS UNSIGNED) <= %d LIMIT 100",
+				$wpdb->esc_like( self::NONCE_CLAIM_PREFIX ) . '%',
+				$now
+			)
+		);
+
+		if ( ! $names ) {
+			return;
+		}
+
+		$placeholders = implode( ', ', array_fill( 0, count( $names ), '%s' ) );
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- Claims are never cached; $placeholders holds only %s.
+		$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name IN ($placeholders)", $names ) );
 	}
 
 	/**

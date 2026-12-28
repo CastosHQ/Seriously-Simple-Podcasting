@@ -69,11 +69,10 @@ jQuery(document).ready(function ($) {
 	 */
 	function update_progress_log(episodes) {
 		var ssp_external_feed_status = $('#ssp-external-feed-status');
-		var log_html = '';
+		ssp_external_feed_status.empty();
 		for (var i = 0; i < episodes.length; i++) {
-			log_html = '<p>Imported ' + episodes[i] + '</p>' + log_html;
+			$('<p>').text('Imported ' + episodes[i]).prependTo(ssp_external_feed_status);
 		}
-		ssp_external_feed_status.html(log_html);
 	}
 
 	function show_success_message($msg) {

@@ -13,6 +13,7 @@ namespace SeriouslySimplePodcasting\Rest;
 use SeriouslySimplePodcasting\Entities\Sync_Status;
 use SeriouslySimplePodcasting\Handlers\Options_Handler;
 use SeriouslySimplePodcasting\Handlers\Series_Handler;
+use SeriouslySimplePodcasting\Helpers\Episode_Membership_Query;
 use SeriouslySimplePodcasting\Repositories\Episode_Repository;
 
 /**
@@ -37,6 +38,13 @@ class Rest_Api_Controller {
 	 * @var Series_Handler
 	 */
 	protected $series_handler;
+
+	/**
+	 * Access decision for the REST item being prepared, with the request, episode and user it belongs to.
+	 *
+	 * @var array|null
+	 */
+	private $item_access;
 
 	/**
 	 * Gets the default podcast data.
@@ -79,6 +87,8 @@ class Rest_Api_Controller {
 
 		$this->episode_repository = $episode_repository;
 		$this->series_handler     = $series_handler;
+
+		Episode_Membership_Query::instance()->register_hooks();
 
 		// Register custom REST API routes.
 		add_action( 'rest_api_init', array( $this, 'register_rest_routes' ) );
@@ -242,11 +252,36 @@ class Rest_Api_Controller {
 	 */
 	public function maybe_hide_meta_for_private_podcast( $response, $post, $request ) {
 		// Meta holds the media URLs, so it is hidden whenever the episode is inaccessible.
-		if ( ! ssp_can_access_episode( $post, $request ) ) {
+		if ( ! $this->can_access_item( $post->ID, $request ) ) {
 			unset( $response->data['meta'], $response->data['ssp_episode_guid'] );
 		}
 
+		// This is the last check of the item, so the next item or a repeated request gets a fresh one.
+		$this->item_access = null;
+
 		return $response;
+	}
+
+	/**
+	 * Checks access to an episode once for all fields of its REST item, because each check may query the database.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param int              $episode_id Episode ID.
+	 * @param \WP_REST_Request $request    Request object.
+	 *
+	 * @return bool
+	 */
+	private function can_access_item( $episode_id, $request ) {
+		$item = array( $request, (int) $episode_id, get_current_user_id() );
+		if ( ! $this->item_access || $item !== $this->item_access['item'] ) {
+			$this->item_access = array(
+				'item'    => $item,
+				'allowed' => ssp_can_access_episode( $episode_id, $request ),
+			);
+		}
+
+		return $this->item_access['allowed'];
 	}
 
 	/**
@@ -848,7 +883,7 @@ class Rest_Api_Controller {
 	 * return tring
 	 */
 	public function get_rest_audio_download_link( $object, $field_name, $request ) {
-		if ( ! empty( $object['meta']['audio_file'] ) && ssp_can_access_episode( $object['id'], $request ) ) {
+		if ( ! empty( $object['meta']['audio_file'] ) && $this->can_access_item( $object['id'], $request ) ) {
 			return $this->episode_repository->get_episode_download_link( $object['id'] );
 		}
 
@@ -866,7 +901,7 @@ class Rest_Api_Controller {
 	 * @return string
 	 */
 	public function get_rest_audio_player_link( $object, $field_name, $request ) {
-		if ( ! empty( $object['meta']['audio_file'] ) && ssp_can_access_episode( $object['id'], $request ) ) {
+		if ( ! empty( $object['meta']['audio_file'] ) && $this->can_access_item( $object['id'], $request ) ) {
 			return $this->episode_repository->get_passthrough_url( $object['id'] );
 		}
 
@@ -883,7 +918,7 @@ class Rest_Api_Controller {
 	 * @return bool|string|void
 	 */
 	public function get_rest_audio_player( $object, $field_name, $request ) {
-		if ( ! empty( $object['meta']['audio_file'] ) && ssp_can_access_episode( $object['id'], $request ) ) {
+		if ( ! empty( $object['meta']['audio_file'] ) && $this->can_access_item( $object['id'], $request ) ) {
 			$player_style = get_option( 'ss_podcasting_player_style', 'standard' );
 			if ( empty( $player_style ) ) {
 				$player_style = 'standard';

@@ -99,34 +99,38 @@ class Review_Controller {
 	 * @return void
 	 */
 	public function init_ajax() {
-		add_action(
-			'wp_ajax_ssp_review_notice_status',
-			function () {
-				$status = sanitize_key( (string) filter_input( INPUT_POST, 'status' ) );
-				$nonce  = (string) filter_input( INPUT_POST, 'nonce' );
+		add_action( 'wp_ajax_ssp_review_notice_status', array( $this, 'ssp_review_notice_status' ) );
+	}
 
-				$allowed_statuses = array(
-					self::STATUS_DISMISS,
-					self::STATUS_REVIEWED,
-					self::STATUS_REVIEW,
-					self::STATUS_LATER,
-				);
+	/**
+	 * Handles review notice status updates.
+	 *
+	 * @return void
+	 */
+	public function ssp_review_notice_status() {
+		$status = isset( $_POST['status'] ) ? sanitize_key( (string) $_POST['status'] ) : '';
+		$nonce  = isset( $_POST['nonce'] ) ? sanitize_text_field( wp_unslash( $_POST['nonce'] ) ) : '';
 
-				if ( ! wp_verify_nonce( $nonce, 'ssp_review_notice_' . $status ) || ! in_array( $status, $allowed_statuses, true ) ) {
-					wp_send_json_error();
-				}
-
-				switch ( $status ) {
-					case self::STATUS_LATER:
-						$this->schedule_review_notice( self::LATER_DELAY );
-						break;
-					default:
-						$this->update_review_status( $status );
-				}
-
-				wp_send_json_success();
-			}
+		$allowed_statuses = array(
+			self::STATUS_DISMISS,
+			self::STATUS_REVIEWED,
+			self::STATUS_REVIEW,
+			self::STATUS_LATER,
 		);
+
+		if ( ! wp_verify_nonce( $nonce, 'ssp_review_notice_' . $status ) || ! in_array( $status, $allowed_statuses, true ) || ! current_user_can( 'manage_podcast' ) ) {
+			wp_send_json_error();
+		}
+
+		switch ( $status ) {
+			case self::STATUS_LATER:
+				$this->schedule_review_notice( self::LATER_DELAY );
+				break;
+			default:
+				$this->update_review_status( $status );
+		}
+
+		wp_send_json_success();
 	}
 
 	/**
@@ -177,6 +181,10 @@ class Review_Controller {
 	 * @return void
 	 */
 	public function display_review_notice() {
+		if ( ! current_user_can( 'manage_podcast' ) ) {
+			return;
+		}
+
 		$this->renderer->render( 'review-notice' );
 	}
 

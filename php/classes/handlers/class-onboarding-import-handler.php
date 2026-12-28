@@ -379,11 +379,11 @@ class Onboarding_Import_Handler {
 	 */
 	protected function get_feed_image( $feed, $itunes ) {
 		if ( isset( $itunes->image ) && isset( $itunes->image->attributes()->href ) ) {
-			return esc_url_raw( (string) $itunes->image->attributes()->href );
+			return RSS_Import_Handler::sanitize_import_url( (string) $itunes->image->attributes()->href );
 		}
 
 		if ( isset( $feed->channel->image->url ) ) {
-			return esc_url_raw( (string) $feed->channel->image->url );
+			return RSS_Import_Handler::sanitize_import_url( (string) $feed->channel->image->url );
 		}
 
 		return '';

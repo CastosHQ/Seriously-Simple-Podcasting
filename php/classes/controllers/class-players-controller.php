@@ -273,6 +273,38 @@ class Players_Controller {
 
 
 	/**
+	 * Stores the episode's file size if it is not known yet.
+	 *
+	 * A failed check is remembered for an hour, so page views do not repeat it.
+	 *
+	 * @since 3.18.2
+	 * @param int    $episode_id Episode post ID.
+	 * @param string $file       Episode file URL.
+	 * @return void
+	 */
+	protected function maybe_store_file_size( $episode_id, $file ) {
+		if ( get_post_meta( $episode_id, 'filesize', true ) ) {
+			return;
+		}
+
+		$failure_key = 'ssp_size_failure_' . md5( $file );
+		if ( false !== get_transient( $failure_key ) ) {
+			return;
+		}
+
+		$size = $this->episode_repository->get_file_size( $file );
+		if ( empty( $size['formatted'] ) ) {
+			set_transient( $failure_key, 1, HOUR_IN_SECONDS );
+			return;
+		}
+
+		update_post_meta( $episode_id, 'filesize', $size['formatted'] );
+		if ( isset( $size['raw'] ) ) {
+			update_post_meta( $episode_id, 'filesize_raw', $size['raw'] );
+		}
+	}
+
+	/**
 	 * Fetch episode meta details
 	 *
 	 * @param  integer $episode_id ID of episode post
@@ -294,20 +326,8 @@ class Players_Controller {
 		$link = $this->episode_repository->get_episode_download_link( $episode_id, 'download' );
 
 		$duration = get_post_meta( $episode_id, 'duration', true );
-		$size     = get_post_meta( $episode_id, 'filesize', true );
-		if ( ! $size ) {
-			$size_data = $this->episode_repository->get_file_size( $file );
-			$size      = isset( $size_data['formatted'] ) ? $size_data['formatted'] : 0;
-			if ( $size ) {
-				if ( isset( $size_data['formatted'] ) ) {
-					update_post_meta( $episode_id, 'filesize', $size_data['formatted'] );
-				}
 
-				if ( isset( $size_data['raw'] ) ) {
-					update_post_meta( $episode_id, 'filesize_raw', $size_data['raw'] );
-				}
-			}
-		}
+		$this->maybe_store_file_size( $episode_id, $file );
 
 		$date_recorded = get_post_meta( $episode_id, 'date_recorded', true );
 

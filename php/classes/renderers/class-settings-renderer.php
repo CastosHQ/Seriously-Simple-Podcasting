@@ -344,7 +344,7 @@ class Settings_Renderer implements Service {
 				'" rows="5" cols="50" name="' . esc_attr( $option_name ) .
 				'" placeholder="' . esc_attr( $field['placeholder'] ) .
 				'" class="' . $this->get_field_class( $field ) . '"' .
-				$this->get_data_attrs( $field ) . '>' . $data . '</textarea><br/>' . "\n";
+				$this->get_data_attrs( $field ) . '>' . esc_html( $data ) . '</textarea><br/>' . "\n";
 	}
 
 	/**

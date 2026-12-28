@@ -4,10 +4,7 @@ namespace Tests\WPUnit;
 
 use SeriouslySimplePodcasting\Integrations\Paid_Memberships_Pro\Paid_Memberships_Pro_Integrator;
 
-// Provide a global-namespace stub for pmpro_getMembershipLevelsForUser() so
-// tests that exercise the non-editor code-path (which reaches has_access())
-// do not trigger a fatal "call to undefined function".
-require_once __DIR__ . '/_pmpro-stubs.php';
+require_once __DIR__ . '/_membership-stubs.php';
 
 class PaidMembershipsProIntegratorTest extends \Codeception\TestCase\WPTestCase {
 
@@ -148,7 +145,7 @@ class PaidMembershipsProIntegratorTest extends \Codeception\TestCase\WPTestCase 
 	 * Sanity check: when the series has no PMPro levels configured, any user
 	 * (including a subscriber) must receive access.
 	 *
-	 * has_access() short-circuits on empty $related_level_ids and returns true
+	 * has_access() short-circuits on empty $levels and returns true
 	 * without calling pmpro_getMembershipLevelsForUser().
 	 *
 	 * @covers \SeriouslySimplePodcasting\Integrations\Paid_Memberships_Pro\Paid_Memberships_Pro_Integrator::access_filter()

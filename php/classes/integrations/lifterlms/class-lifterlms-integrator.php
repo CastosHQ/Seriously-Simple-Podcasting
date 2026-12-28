@@ -13,7 +13,6 @@ use SeriouslySimplePodcasting\Handlers\Feed_Handler;
 use SeriouslySimplePodcasting\Helpers\Log_Helper;
 use SeriouslySimplePodcasting\Integrations\Abstract_Integrator;
 use SeriouslySimplePodcasting\Traits\Singleton;
-use WP_Term;
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
@@ -42,36 +41,14 @@ class LifterLMS_Integrator extends Abstract_Integrator {
 	 */
 	const SINGLE_SYNC_DATA_OPTION = 'ssp_lifterlms_single_sync_data';
 
+	/**
+	 * Option with the required courses of a series.
+	 *
+	 * @var string
+	 */
+	const SERIES_LEVELS_OPTION = 'series_%s_lifterlms_courses';
+
 	use Singleton;
-
-	/**
-	 * Feed handler instance.
-	 *
-	 * @var Feed_Handler
-	 */
-	protected $feed_handler;
-
-	/**
-	 * Castos handler instance.
-	 *
-	 * @var Castos_Handler
-	 */
-	protected $castos_handler;
-
-	/**
-	 * Log helper instance.
-	 *
-	 * @var Log_Helper
-	 */
-	protected $logger;
-
-	/**
-	 * Castos podcasts array.
-	 *
-	 * @var array
-	 */
-	protected $castos_podcasts;
-
 
 	/**
 	 * Initialize the LifterLMS integrator.
@@ -91,8 +68,10 @@ class LifterLMS_Integrator extends Abstract_Integrator {
 
 		if ( is_admin() && ! ssp_is_ajax() ) {
 			$this->init_integration_settings();
-		} elseif ( self::integration_enabled() ) {
-				$this->protect_private_series();
+		}
+
+		if ( self::integration_enabled() ) {
+			$this->protect_private_series();
 		}
 
 		if ( ssp_is_connected_to_castos() ) {
@@ -317,7 +296,7 @@ class LifterLMS_Integrator extends Abstract_Integrator {
 		$series_terms = $this->get_series();
 
 		foreach ( $series_terms as $series ) {
-			$course_ids = $this->get_series_course_ids( array( $series ) );
+			$course_ids = $this->get_series_level_ids( $series->term_id );
 
 			if ( in_array( $course_id, $course_ids ) ) {
 				$series_ids[] = $series->term_id;
@@ -338,13 +317,48 @@ class LifterLMS_Integrator extends Abstract_Integrator {
 
 
 	/**
-	 * Protects private series.
-	 * */
-	protected function protect_private_series() {
-		add_action( 'ssp_before_feed', array( $this, 'protect_feed_access' ) );
+	 * Registers the page protection.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @return void
+	 */
+	protected function register_frontend_hooks() {
 		add_filter( 'template_include', array( $this, 'protect_content' ) );
 	}
 
+	/**
+	 * Checks the episode's LifterLMS membership restriction.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param \WP_Post $episode Episode post.
+	 * @return bool
+	 */
+	protected function is_episode_restricted( $episode ) {
+		return function_exists( 'llms_is_post_restricted_by_membership' ) && llms_is_post_restricted_by_membership( $episode->ID );
+	}
+
+	/**
+	 * Checks the series courses and the episode's own LifterLMS membership.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param \WP_Post $episode Episode post.
+	 * @return bool
+	 */
+	protected function can_access_episode( $episode ) {
+		if ( ! parent::can_access_episode( $episode ) ) {
+			return false;
+		}
+		if ( ! function_exists( 'llms_is_post_restricted_by_membership' ) ) {
+			return true;
+		}
+
+		// LifterLMS returns a membership ID for enrolled users too.
+		$membership_id = llms_is_post_restricted_by_membership( $episode->ID, get_current_user_id() );
+		return ! $membership_id || $this->has_access( wp_get_current_user(), array( $membership_id ) );
+	}
 
 	/**
 	 * This code was partially copied and modified from LLMS_Template_Loader::template_loader()
@@ -369,7 +383,7 @@ class LifterLMS_Integrator extends Abstract_Integrator {
 
 		// Let's find courses that are related to private series
 		// If user don't have access to any of those courses then don't provide access to them
-		$course_ids = $this->get_series_course_ids( $private_series );
+		$course_ids = $this->get_combined_level_ids( $private_series );
 
 		$restrict_filter = function ( $results, $post_id ) {
 			$results['restriction_id'] = $post_id;
@@ -419,99 +433,45 @@ class LifterLMS_Integrator extends Abstract_Integrator {
 
 
 	/**
-	 * Protects access to private feeds.
-	 * */
-	public function protect_feed_access() {
-		$series_slug = $this->feed_handler->get_series_slug();
-		if ( empty( $series_slug ) ) {
-			return;
-		}
-
-		$series = get_term_by( 'slug', $this->feed_handler->get_series_slug(), ssp_series_taxonomy() );
-
-		// Do not protect unprotected series
-		if ( ! $this->is_series_protected_in_castos( $series->term_id ) ) {
-			return;
-		}
-
-		// Series is protected, does user have access?
-		$has_access         = true;
-		$related_course_ids = $this->get_series_course_ids( array( $series ) );
-
-		if ( $related_course_ids ) {
-			$has_access = $this->has_access( wp_get_current_user(), $related_course_ids );
-		}
-
-		if ( ! $has_access ) {
-			$description = __( 'This content is Private. To access this podcast, contact the site owner.', 'seriously-simple-podcasting' );
-			$this->feed_handler->render_feed_no_access( $series->term_id, $description );
-			exit();
-		}
-	}
-
-
-	/**
-	 * Check if user has access to the episode. Took the logic from PMPro.
+	 * Finds the series the user can access: those with an enrollment in every required course.
 	 *
-	 * @return bool
-	 * @see pmpro_has_membership_access()
+	 * @since 3.18.2
+	 *
+	 * @param \WP_User $user         User to check.
+	 * @param array    $requirements Series IDs and required courses.
+	 * @return array
 	 */
-	protected function has_access( $user, $course_ids ) {
-		if ( empty( $course_ids ) ) {
-			return true;
+	protected function allowed_series( $user, $requirements ) {
+		if ( ! $requirements ) {
+			return array();
 		}
 
 		$student = new \LLMS_Student( $user );
+		$allowed = array();
+		foreach ( $requirements as $series_id => $course_ids ) {
+			if ( $this->is_enrolled_in_all( $student, $course_ids ) ) {
+				$allowed[] = $series_id;
+			}
+		}
+		return $allowed;
+	}
 
+	/**
+	 * Checks whether a student is enrolled in every given course or membership.
+	 *
+	 * @since 3.18.2
+	 *
+	 * @param \LLMS_Student $student    Student to check.
+	 * @param int[]         $course_ids Course or membership IDs.
+	 * @return bool
+	 */
+	protected function is_enrolled_in_all( $student, $course_ids ) {
 		foreach ( $course_ids as $course_id ) {
 			if ( ! $student->is_enrolled( $course_id ) ) {
 				return false;
 			}
 		}
-
 		return true;
-	}
-
-
-	/**
-	 * Gets series level ids.
-	 *
-	 * @param WP_Term[] $series_terms
-	 *
-	 * @return int[]
-	 */
-	protected function get_series_course_ids( $series_terms ) {
-		$course_ids = array();
-
-		foreach ( $series_terms as $series ) {
-			$courses            = (array) ssp_get_option( sprintf( 'series_%s_lifterlms_courses', $series->term_id ), null );
-			$current_course_ids = array();
-			foreach ( $courses as $course ) {
-				$current_course_ids[] = (int) str_replace( 'course_', '', $course );
-			}
-
-			$course_ids = array_merge( $course_ids, $current_course_ids );
-		}
-
-		return array_filter( $course_ids );
-	}
-
-
-	/**
-	 * Gets array of episode series terms.
-	 *
-	 * @param $post_id
-	 *
-	 * @return WP_Term[]
-	 */
-	protected function get_episode_series( $post_id ) {
-		$series = wp_get_post_terms( $post_id, ssp_series_taxonomy() );
-
-		if ( is_wp_error( $series ) ) {
-			return array();
-		}
-
-		return $series;
 	}
 
 
@@ -594,22 +554,10 @@ class LifterLMS_Integrator extends Abstract_Integrator {
 			$checkbox_options[ 'course_' . $course->ID ] = $course->post_title;
 		}
 
-		foreach ( $series as $series_item ) {
-			$series_item_settings = array(
-				'id'          => sprintf( 'series_%s_lifterlms_courses', $series_item->term_id ),
-				'label'       => $series_item->name,
-				'type'        => 'select2_multi',
-				'options'     => $checkbox_options,
-				'description' => 'Require enrollment to course',
-			);
-
-			if ( ! $this->is_series_protected_in_castos( $series_item->term_id ) ) {
-				$series_item_settings['type']        = 'info';
-				$series_item_settings['description'] = 'Please first make this podcast private in your Castos dashboard';
-			}
-
-			$settings['fields'][] = $series_item_settings;
-		}
+		$settings['fields'] = array_merge(
+			$settings['fields'],
+			$this->membership_settings_fields( $series, $checkbox_options, 'Require enrollment to course', true )
+		);
 
 		return $settings;
 	}
@@ -620,47 +568,13 @@ class LifterLMS_Integrator extends Abstract_Integrator {
 	 */
 	protected function get_courses() {
 		$args = array(
-			'post_type'   => 'course',
-			'post_status' => 'publish',
+			'post_type'              => 'course',
+			'post_status'            => 'publish',
+			'posts_per_page'         => -1,
+			'update_post_meta_cache' => false,
+			'update_post_term_cache' => false,
 		);
 
 		return get_posts( $args );
-	}
-
-
-	/**
-	 * Check if the series is protected on Castos side.
-	 *
-	 * @param int  $series_id
-	 * @param bool $default
-	 *
-	 * @return bool|mixed
-	 */
-	protected function is_series_protected_in_castos( $series_id, $default = false ) {
-		$podcasts = $this->get_castos_podcasts();
-
-		foreach ( $podcasts as $podcast ) {
-			if ( isset( $podcast['series_id'] ) && $series_id === $podcast['series_id'] ) {
-				return $podcast['is_feed_protected'];
-			}
-		}
-
-		// Return true
-		return $default;
-	}
-
-
-	/**
-	 * @return array
-	 */
-	protected function get_castos_podcasts() {
-		if ( is_null( $this->castos_podcasts ) ) {
-			$podcasts              = $this->castos_handler->get_podcasts();
-			$this->castos_podcasts = isset( $podcasts['data']['podcast_list'] ) ?
-				$podcasts['data']['podcast_list'] :
-				array();
-		}
-
-		return $this->castos_podcasts;
 	}
 }

@@ -917,55 +917,6 @@ class Frontend_Controller {
 	}
 
 	/**
-	 * Get file size with caching
-	 *
-	 * Attempts to get file size from multiple sources in order:
-	 * 1. WordPress cache
-	 * 2. Post meta
-	 * 3. Filesystem (for local attachments)
-	 *
-	 * @since 3.14.2
-	 * @param int    $episode_id Episode post ID.
-	 * @param string $file       File URL.
-	 * @return int|false File size in bytes or false if not determinable.
-	 */
-	protected function get_file_size( $episode_id, $file ) {
-		// Check cache first.
-		$size = wp_cache_get( $episode_id, 'filesize_raw' );
-
-		$this->log( __METHOD__ . ': Cached size: ' . $size );
-
-		// Nothing in the cache, let's see if we can figure it out.
-		if ( false === $size ) {
-
-			// Check post meta.
-			$size = get_post_meta( $episode_id, 'filesize_raw', true );
-
-			$this->log( __METHOD__ . ': Size raw: ' . $size );
-
-			if ( empty( $size ) ) {
-
-				// Try to get size from filesystem for local attachments.
-				$attachment_id = $this->get_attachment_id_from_url( $file );
-
-				if ( ! empty( $attachment_id ) ) {
-					$attached_file = get_attached_file( $attachment_id );
-					if ( $attached_file && file_exists( $attached_file ) ) {
-						$size = filesize( $attached_file );
-						$this->log( __METHOD__ . ': Estimated size: ' . $size );
-						update_post_meta( $episode_id, 'filesize_raw', $size );
-					}
-				}
-			}
-
-			// Update the cache.
-			wp_cache_set( $episode_id, $size, 'filesize_raw' );
-		}
-
-		return $size;
-	}
-
-	/**
 	 * Set download headers
 	 *
 	 * Sets HTTP headers required for file downloads.
@@ -977,7 +928,7 @@ class Frontend_Controller {
 	 */
 	protected function set_download_headers( $episode_id, $size ) {
 		// Send Content-Length header if size is known.
-		if ( ! empty( $size ) ) {
+		if ( false !== $size ) {
 			header( 'Content-Length: ' . $size );
 		}
 
@@ -1002,22 +953,237 @@ class Frontend_Controller {
 	 * @return void Exits after serving file.
 	 */
 	protected function serve_download_file( $episode_id, $file ) {
-		// Get file size with caching.
-		$size = $this->get_file_size( $episode_id, $file );
+		$local_file = $this->episode_repository->get_local_file_path( $file );
 
-		// Set download headers.
-		$this->set_download_headers( $episode_id, $size );
+		// A site's own ssp_readfile_chunked() may know only file names, so it gets no remote files.
+		$supports_streams = defined( 'SSP_READFILE_CHUNKED_SUPPORTS_STREAMS' );
 
-		// Encode file URL for safe transmission.
-		$file = $this->encode_file_url( $file );
-
-		// Re-validate URL immediately before file access.
-		if ( ! $this->validate_file_url( $file ) ) {
-			$this->block_invalid_url( $file, 'Pre-access validation failed' );
+		if ( $local_file ) {
+			$download = $this->open_local_download( $local_file );
+		} else {
+			$download = $supports_streams ? $this->open_proxy_download( $this->encode_file_url( $file ) ) : false;
 		}
 
-		// Use ssp_readfile_chunked() if allowed on the server or simply access file directly.
-		@ssp_readfile_chunked( $file ) or header( 'Location: ' . $file );
+		if ( ! $download ) {
+			$this->serve_redirect_file( $file );
+			return;
+		}
+
+		if ( $local_file ) {
+			$this->maybe_store_attachment_size( $episode_id, $file, $download['size'] );
+		}
+
+		$this->set_download_headers( $episode_id, $download['size'] );
+		$is_sent = @ssp_readfile_chunked( $supports_streams ? $download['stream'] : $local_file );
+
+		if ( is_resource( $download['stream'] ) ) {
+			fclose( $download['stream'] );
+		}
+
+		// Nothing has reached the visitor yet, so the file can still be served as a redirect.
+		$expect_data = false === $download['size'] || (float) $download['size'] > 0;
+		if ( ( ! $is_sent || ( $supports_streams && $expect_data ) ) && ! headers_sent() && ! ob_get_length() ) {
+			$this->remove_download_headers();
+			$this->serve_redirect_file( $file );
+		}
+	}
+
+	/**
+	 * Remove the headers added by set_download_headers()
+	 *
+	 * @since 3.18.2
+	 * @return void
+	 */
+	protected function remove_download_headers() {
+		$headers = array( 'Content-Length', 'Content-Type', 'Content-Description', 'Content-Disposition', 'Content-Transfer-Encoding' );
+		foreach ( $headers as $header ) {
+			header_remove( $header );
+		}
+	}
+
+	/**
+	 * Stores the size of a local attachment if the episode has none, for feeds and the REST API.
+	 *
+	 * @since 3.18.2
+	 * @param int       $episode_id Episode post ID.
+	 * @param string    $file       File URL.
+	 * @param int|false $size       File size in bytes, or false if unknown.
+	 * @return void
+	 */
+	protected function maybe_store_attachment_size( $episode_id, $file, $size ) {
+		if ( false === $size || get_post_meta( $episode_id, 'filesize_raw', true ) ) {
+			return;
+		}
+
+		if ( $this->get_attachment_id_from_url( $file ) ) {
+			update_post_meta( $episode_id, 'filesize_raw', $size );
+		}
+	}
+
+	/**
+	 * Opens a local file for download.
+	 *
+	 * @since 3.18.2
+	 * @param string $path File path.
+	 * @return array|false Open stream and its size (false if unknown), or false on failure.
+	 */
+	protected function open_local_download( $path ) {
+		$stream = @fopen( $path, 'rb' );
+		if ( ! $stream ) {
+			return false;
+		}
+
+		$stat = fstat( $stream );
+
+		return array(
+			'stream' => $stream,
+			'size'   => $stat['size'] ?? false,
+		);
+	}
+
+	/**
+	 * Opens an explicitly allowed HTTPS media URL without following redirects.
+	 *
+	 * @since 3.18.2
+	 * @param string $url Media URL.
+	 * @return array|false Open stream and its size (false if unknown) for a 200 response, or false.
+	 */
+	protected function open_proxy_download( $url ) {
+		if ( ! $this->is_proxy_download_allowed( $url ) ) {
+			return false;
+		}
+
+		$options  = array(
+			'http' => array(
+				'follow_location' => 0,
+				'max_redirects'   => 0,
+				'ignore_errors'   => true,
+			),
+		);
+		$response = $this->open_download_response( $url, $options );
+		if ( ! $response ) {
+			return false;
+		}
+
+		list( $status, $size ) = $this->parse_download_headers( $response['headers'] );
+		if ( 200 !== $status ) {
+			fclose( $response['stream'] );
+			return false;
+		}
+
+		return array(
+			'stream' => $response['stream'],
+			'size'   => $size,
+		);
+	}
+
+	/**
+	 * Checks whether the server may fetch a remote file and send it as a download.
+	 *
+	 * Allows only HTTPS files on Castos, on its old addresses, and on hosts added by the site owner.
+	 *
+	 * @since 3.18.2
+	 * @param string $url Media URL.
+	 * @return bool
+	 */
+	protected function is_proxy_download_allowed( $url ) {
+		$parts = wp_parse_url( $url );
+		if ( empty( $parts['scheme'] ) || 'https' !== strtolower( $parts['scheme'] )
+			|| empty( $parts['host'] ) || isset( $parts['user'] ) || isset( $parts['pass'] ) ) {
+			return false;
+		}
+
+		$host         = strtolower( $parts['host'] );
+		$castos_hosts = array( 'castos.com', 'episodes.seriouslysimplepodcasting.com', 'seriouslysimplepodcasting.s3.amazonaws.com' );
+		if ( in_array( $host, $castos_hosts, true ) || '.castos.com' === substr( $host, -11 ) ) {
+			return true;
+		}
+
+		// Anyone can have a bucket on these hosts, so the path must stay inside the Castos one.
+		$shared_hosts = array( 's3.amazonaws.com', 's3.us-west-001.backblazeb2.com' );
+		if ( in_array( $host, $shared_hosts, true ) && $this->is_castos_bucket_path( $parts['path'] ?? '' ) ) {
+			return true;
+		}
+
+		/**
+		 * Allows site owners to add exact HTTPS hosts for proxied downloads.
+		 *
+		 * @since 3.18.2
+		 * @param string[] $hosts Additional hostnames.
+		 */
+		$extra_hosts = apply_filters( 'ssp_download_proxy_hosts', array() );
+
+		return is_array( $extra_hosts ) && in_array( $host, array_map( 'strtolower', array_filter( $extra_hosts, 'is_string' ) ), true );
+	}
+
+	/**
+	 * Checks that a path on a shared storage host stays inside the Castos bucket.
+	 *
+	 * @since 3.18.2
+	 * @param string $path URL path.
+	 * @return bool
+	 */
+	protected function is_castos_bucket_path( $path ) {
+		if ( 0 !== strpos( $path, '/seriouslysimplepodcasting/' ) ) {
+			return false;
+		}
+
+		// Refuse double encoding, backslashes and dot segments, which could lead out of the bucket.
+		$decoded_path = rawurldecode( $path );
+
+		return false === strpbrk( $decoded_path, '%\\' ) && ! preg_match( '#/\.\.?(/|$)#', $decoded_path );
+	}
+
+	/**
+	 * Reads the final status and body size from raw HTTP response headers.
+	 *
+	 * @since 3.18.2
+	 * @param string[] $headers Raw header lines.
+	 * @return array Status code, and size in bytes or false if it is missing or ambiguous.
+	 */
+	protected function parse_download_headers( $headers ) {
+		$status     = 0;
+		$lengths    = array();
+		$is_chunked = false;
+
+		foreach ( $headers as $header ) {
+			if ( preg_match( '#^HTTP/\S+\s+(\d{3})(?:\s|$)#i', $header, $matches ) ) {
+				// A new status line starts a new response.
+				$status     = (int) $matches[1];
+				$lengths    = array();
+				$is_chunked = false;
+			} elseif ( preg_match( '/^content-length\s*:\s*(.*?)\s*$/i', $header, $matches ) ) {
+				$lengths[] = $matches[1];
+			} elseif ( preg_match( '/^transfer-encoding\s*:/i', $header ) ) {
+				$is_chunked = true;
+			}
+		}
+
+		$has_size = ! $is_chunked && 1 === count( $lengths ) && ctype_digit( $lengths[0] );
+
+		return array( $status, $has_size ? $lengths[0] : false );
+	}
+
+	/**
+	 * Opens an HTTP response and captures its headers.
+	 *
+	 * @since 3.18.2
+	 * @param string $url     Media URL.
+	 * @param array  $options Stream context options.
+	 * @return array|false Open stream and response headers, or false on failure.
+	 */
+	protected function open_download_response( $url, $options ) {
+		$stream = @fopen( $url, 'rb', false, stream_context_create( $options ) );
+		if ( ! $stream ) {
+			return false;
+		}
+
+		$headers = stream_get_meta_data( $stream )['wrapper_data'] ?? array();
+
+		return array(
+			'stream'  => $stream,
+			'headers' => is_array( $headers ) ? $headers : array(),
+		);
 	}
 
 	/**
@@ -1968,7 +2134,8 @@ class Frontend_Controller {
 					$series_feed_url = $feed_url . '&podcast_series=' . $current_obj->slug;
 				}
 
-				$html .= "\n" . '<link rel="alternate" type="application/rss+xml" title="' . sprintf( __( '%s RSS feed', 'seriously-simple-podcasting' ), $current_obj->name ) . '" href="' . esc_url( $series_feed_url ) . '" />';
+				/* translators: %s: Podcast name. */
+				$html .= "\n" . '<link rel="alternate" type="application/rss+xml" title="' . esc_attr( sprintf( __( '%s RSS feed', 'seriously-simple-podcasting' ), $current_obj->name ) ) . '" href="' . esc_url( $series_feed_url ) . '" />';
 			}
 		}
 

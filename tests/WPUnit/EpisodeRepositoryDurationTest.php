@@ -16,7 +16,23 @@ require_once __DIR__ . '/_mp3-fixtures.php';
  */
 class EpisodeRepositoryDurationTest extends \Codeception\TestCase\WPTestCase {
 
-	use Mp3_Fixtures;
+	use Mp3_Fixtures {
+		write_fixture as write_temp_fixture;
+	}
+
+	protected function write_fixture( $bytes, $extension = 'mp3' ) {
+		$temp    = $this->write_temp_fixture( $bytes, $extension );
+		$uploads = wp_upload_dir();
+		$path    = trailingslashit( $uploads['basedir'] ) . basename( $temp );
+		$this->assertTrue( rename( $temp, $path ) );
+		$this->fixtures[] = $path;
+		return $path;
+	}
+
+	protected function fixture_url( $path ) {
+		$uploads = wp_upload_dir();
+		return trailingslashit( $uploads['baseurl'] ) . basename( $path );
+	}
 
 	/**
 	 * @var Episode_Repository
@@ -40,7 +56,7 @@ class EpisodeRepositoryDurationTest extends \Codeception\TestCase\WPTestCase {
 		// 460 frames * 1152 samples / 44100 Hz = 12.02s. getID3 alone reports 0:06.
 		$file = $this->build_mp3( array( 'frames' => 460 ) );
 
-		$this->assertSame( '0:12', $this->episode_repository->get_file_duration( $file ) );
+		$this->assertSame( '0:12', $this->episode_repository->get_file_duration( $this->fixture_url( $file ) ) );
 	}
 
 	/**
@@ -55,7 +71,7 @@ class EpisodeRepositoryDurationTest extends \Codeception\TestCase\WPTestCase {
 			)
 		);
 
-		$this->assertSame( '0:13', $this->episode_repository->get_file_duration( $file ) );
+		$this->assertSame( '0:13', $this->episode_repository->get_file_duration( $this->fixture_url( $file ) ) );
 	}
 
 	/**
@@ -78,7 +94,7 @@ class EpisodeRepositoryDurationTest extends \Codeception\TestCase\WPTestCase {
 
 		$this->assertSame( 1, (int) $data['channels'], 'fixture should be mono' );
 		$this->assertSame( '0:12', $data['length_formatted'], 'getID3 should already be correct here' );
-		$this->assertSame( $data['length_formatted'], $this->episode_repository->get_file_duration( $file ) );
+		$this->assertSame( $data['length_formatted'], $this->episode_repository->get_file_duration( $this->fixture_url( $file ) ) );
 	}
 
 	/**
@@ -95,7 +111,7 @@ class EpisodeRepositoryDurationTest extends \Codeception\TestCase\WPTestCase {
 
 		$data = wp_read_audio_metadata( $file );
 
-		$this->assertSame( $data['length_formatted'], $this->episode_repository->get_file_duration( $file ) );
+		$this->assertSame( $data['length_formatted'], $this->episode_repository->get_file_duration( $this->fixture_url( $file ) ) );
 	}
 
 	/**
@@ -112,7 +128,7 @@ class EpisodeRepositoryDurationTest extends \Codeception\TestCase\WPTestCase {
 
 		$data = wp_read_audio_metadata( $file );
 
-		$this->assertSame( $data['length_formatted'], $this->episode_repository->get_file_duration( $file ) );
+		$this->assertSame( $data['length_formatted'], $this->episode_repository->get_file_duration( $this->fixture_url( $file ) ) );
 	}
 
 	/**
@@ -123,7 +139,7 @@ class EpisodeRepositoryDurationTest extends \Codeception\TestCase\WPTestCase {
 	public function testDurationFormatIsNotZeroPadded() {
 		$short = $this->build_mp3( array( 'frames' => 460 ) );
 
-		$this->assertSame( '0:12', $this->episode_repository->get_file_duration( $short ) );
+		$this->assertSame( '0:12', $this->episode_repository->get_file_duration( $this->fixture_url( $short ) ) );
 
 		// An hour of audio would be a 57 MB fixture, so advertise the frame count
 		// instead of writing it: 137813 * 1152 / 44100 = 3600.02s.
@@ -134,7 +150,7 @@ class EpisodeRepositoryDurationTest extends \Codeception\TestCase\WPTestCase {
 			)
 		);
 
-		$this->assertSame( '1:00:00', $this->episode_repository->get_file_duration( $long ) );
+		$this->assertSame( '1:00:00', $this->episode_repository->get_file_duration( $this->fixture_url( $long ) ) );
 	}
 
 	/**
@@ -148,14 +164,14 @@ class EpisodeRepositoryDurationTest extends \Codeception\TestCase\WPTestCase {
 
 		$this->assertSame( 1, (int) $data['channels'], 'fixture should be mono' );
 		$this->assertNotSame( 'mp3', $data['dataformat'], 'fixture should not be an MP3' );
-		$this->assertSame( $data['length_formatted'], $this->episode_repository->get_file_duration( $file ) );
+		$this->assertSame( $data['length_formatted'], $this->episode_repository->get_file_duration( $this->fixture_url( $file ) ) );
 	}
 
 	/**
 	 * @covers Episode_Repository::get_file_duration
 	 */
 	public function testUnreadableFileYieldsNoDuration() {
-		$missing = get_temp_dir() . 'ssp-does-not-exist-' . uniqid() . '.mp3';
+		$missing = trailingslashit( wp_upload_dir()['baseurl'] ) . 'ssp-does-not-exist-' . uniqid() . '.mp3';
 
 		$this->assertFalse( $this->episode_repository->get_file_duration( $missing ) );
 	}
@@ -167,7 +183,7 @@ class EpisodeRepositoryDurationTest extends \Codeception\TestCase\WPTestCase {
 	 * @covers Episode_Repository::get_file_duration
 	 */
 	public function testDurationFilterRunsWhenMetadataIsUnavailable() {
-		$missing  = get_temp_dir() . 'ssp-does-not-exist-' . uniqid() . '.mp3';
+		$missing  = trailingslashit( wp_upload_dir()['baseurl'] ) . 'ssp-does-not-exist-' . uniqid() . '.mp3';
 		$received = 'not-called';
 
 		$filter = function ( $duration ) use ( &$received ) {
@@ -177,8 +193,11 @@ class EpisodeRepositoryDurationTest extends \Codeception\TestCase\WPTestCase {
 		};
 
 		add_filter( 'ssp_file_duration', $filter );
-		$result = $this->episode_repository->get_file_duration( $missing );
-		remove_filter( 'ssp_file_duration', $filter );
+		try {
+			$result = $this->episode_repository->get_file_duration( $missing );
+		} finally {
+			remove_filter( 'ssp_file_duration', $filter );
+		}
 
 		$this->assertFalse( $received, 'filter should receive the unresolved duration' );
 		$this->assertSame( '42:00', $result, 'filter return value should be used' );

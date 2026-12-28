@@ -89,7 +89,7 @@ echo '<?xml version="1.0" encoding="' . get_option( 'blog_charset' ) . '"?>' . "
 		<itunes:subtitle><?php echo esc_html( $subtitle ); ?></itunes:subtitle>
 		<itunes:author><?php echo esc_html( $author ); ?></itunes:author>
 		<?php if ( $itunes_type ) :
-		?><itunes:type><?php echo $itunes_type; ?></itunes:type>
+		?><itunes:type><?php echo esc_html( $itunes_type ); ?></itunes:type>
 		<?php endif
 		?><itunes:summary><?php echo esc_html( $description ); ?></itunes:summary>
 		<itunes:owner>

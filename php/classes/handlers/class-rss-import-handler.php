@@ -856,8 +856,15 @@ class RSS_Import_Handler {
 		$tags = array_diff( array( 'style', 'script' ), array_keys( $allowed_html ) );
 
 		if ( $tags ) {
-			// One pass in document order, so a tag name inside another block's text is not taken for a tag.
-			$html = preg_replace( '#<!--.*?(?:-->|\z)(*SKIP)(*F)|<(' . implode( '|', $tags ) . ')\b[^>]*>.*?(?:</\1\s*>|\z)#is', '', $html );
+			$names      = implode( '|', $tags );
+			$attributes = '(?:[^>"\']|"[^"]*"|\'[^\']*\')*+';
+			$comment    = '<!--.*?(?:-->|\z)';
+			$other_tag  = '</?(?!(?:' . $names . ')[\s/>])[a-z]' . $attributes;
+			$block      = '<(' . $names . ')(?=[\s/>])' . $attributes . '(?:>.*?(?:</\1\s*>|\z))?+';
+
+			// One pass in document order, so a tag name inside a comment, an attribute or another block is not taken for a tag.
+			// Unfinished tags match too, so malformed content is not scanned again from every tag.
+			$html = preg_replace( '#(?:' . $comment . '|' . $other_tag . ')(*SKIP)(*F)|' . $block . '#is', '', $html );
 		}
 
 		return wp_kses( $html, $allowed_html );
